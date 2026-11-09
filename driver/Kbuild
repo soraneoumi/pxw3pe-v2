@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := pxw3pe.o
+pxw3pe-y := pxw3pe_main.o dvb_glue.o chrdev_glue.o board_glue.o
+
+# The kernel builds its own crates as edition 2021. This module is edition 2024 (rustc 1.85
+# or newer); the edition is a per-crate setting, so it links with the kernel crates as is.
+rustflags-remove-y := --edition=2021
+rustflags-y := --edition=2024
