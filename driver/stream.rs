@@ -16,6 +16,8 @@
 //! then. A port too slow to fill even the shortest transfer within [`TARGET_US`] has its packets
 //! delivered while the transfer fills, by the stream's periodic poll (`platform::Poll`). The
 //! bridge reports lost input with an interrupt of its own, which is counted and logged.
+//! Packets whose sync byte carries no tuner's tag are dropped, and logged in episodes
+//! (`ts::UntaggedEpisodes`), since nothing else would show where they went.
 
 use crate::{
     dvb::Feed,
@@ -23,7 +25,7 @@ use crate::{
     platform::{self, IrqLock, LatencyLimit, mb},
     proto::ts::{self, Descrambler, Port, Routing, TRANSFER, TUNERS},
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::{
     device::{Bound, Device},
     dma::CoherentAllocation,
@@ -67,6 +69,13 @@ const MIN_TRANSFER: usize = 312 * ts::PACKET;
 /// delay the packets of a slow port see at most. 100 ms covers the latencies measured on the
 /// card's host several times over.
 const TARGET_US: u64 = 100_000;
+
+/// How long after a demodulator core of a port was woken, tuned or put to sleep untagged packets
+/// of the port are taken to possibly come from that core, in microseconds: a core that restarts
+/// can send an untagged packet. The demodulator settles within 0.6 s of a terrestrial tune and
+/// about a second after a satellite gain change, and a packet is delivered up to [`TARGET_US`]
+/// after it arrived.
+const UNTAGGED_AFTER_TUNE_US: u64 = 2_000_000;
 
 /// Limit on the time the CPUs may take to leave an idle state while a port's DMA runs, in
 /// microseconds (the kernel's CPU latency QoS). The bridge keeps no packet in reserve: a DMA
@@ -313,6 +322,10 @@ struct PortState {
     filling_since_us: u64,
     /// Held while the port's DMA runs ([`IDLE_EXIT_LATENCY_US`]).
     latency: LatencyLimit,
+    /// Untagged packets of in-sync transfers since the poll last took them, and the episodes
+    /// the poll makes of them for the log.
+    untagged: Option<ts::Untagged>,
+    untagged_episodes: ts::UntaggedEpisodes,
 }
 
 impl PortState {
@@ -345,6 +358,8 @@ impl PortState {
             delivered_tagged: 0,
             filling_since_us: 0,
             latency: LatencyLimit::new()?,
+            untagged: None,
+            untagged_episodes: ts::UntaggedEpisodes::new(),
         })
     }
 
@@ -393,6 +408,11 @@ pub(crate) struct Stream {
     /// until the demodulator has settled on the new signal, because what it emits before then
     /// (while acquiring, and for about a second after a gain change) has packets missing.
     muted: [AtomicBool; TUNERS],
+    /// Per tuner, for the log of untagged packets: its core is being woken, tuned or put to
+    /// sleep, and when the last such change ended (`board.now_us()`, `u64::MAX` before the
+    /// first).
+    core_changing: [AtomicBool; TUNERS],
+    core_changed_us: [AtomicU64; TUNERS],
     /// Input overflows ([`IRQ_OVERFLOW`]) counted by the hard handler, and the count the poll
     /// last looked at for its log message.
     overflows: AtomicU32,
@@ -440,6 +460,8 @@ impl Stream {
                 dev: dev.into(),
                 descrambler,
                 muted: [const { AtomicBool::new(false) }; TUNERS],
+                core_changing: [const { AtomicBool::new(false) }; TUNERS],
+                core_changed_us: [const { AtomicU64::new(u64::MAX) }; TUNERS],
                 overflows: AtomicU32::new(0),
                 overflows_seen: AtomicU32::new(0),
             }),
@@ -450,6 +472,18 @@ impl Stream {
     /// Drops (`true`) or delivers (`false`) the packets of `tuner` from the next transfer on.
     pub(crate) fn set_muted(&self, tuner: usize, muted: bool) {
         self.muted[tuner].store(muted, Ordering::Relaxed);
+    }
+
+    /// Brackets a wake, tune or sleep of the demodulator core of `tuner`, whether it succeeds or
+    /// not: untagged packets are flagged while it runs and for [`UNTAGGED_AFTER_TUNE_US`] after.
+    pub(crate) fn begin_core_change(&self, tuner: usize) {
+        self.core_changing[tuner].store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn end_core_change(&self, tuner: usize) {
+        self.core_changed_us[tuner].store(self.board.now_us(), Ordering::Relaxed);
+        // Whoever sees the change over also sees when it ended.
+        self.core_changing[tuner].store(false, Ordering::Release);
     }
 
     fn state(&self, port: Port) -> &Mutex<PortState> {
@@ -806,7 +840,8 @@ impl Stream {
     /// There is no packet filter. Null packets never arrive: the demodulator or the bridge drops
     /// them before the DMA. Packets flagged with a transport error are delivered, because dropping
     /// them would hide the errors from user space: the DVB demux flags them, skips their continuity
-    /// check and passes them on.
+    /// check and passes them on. Packets without a known tag belong to no tuner and are dropped;
+    /// they are counted for the poll to log.
     fn dispatch(
         &self,
         port: Port,
@@ -818,6 +853,7 @@ impl Stream {
             scratch,
             out,
             sinks,
+            untagged,
             ..
         } = st;
         let transfer = &mut scratch[..length];
@@ -827,12 +863,33 @@ impl Stream {
         }
         let deliver: [bool; TUNERS] =
             core::array::from_fn(|t| sinks[t].is_some() && !self.muted[t].load(Ordering::Relaxed));
+        // The marks are read before the time: a change that ends in between then shows as one
+        // that ended just before, not as one that ended in the future.
+        let changing: [bool; TUNERS] =
+            core::array::from_fn(|t| self.core_changing[t].load(Ordering::Acquire));
+        let changed_us: [u64; TUNERS] =
+            core::array::from_fn(|t| self.core_changed_us[t].load(Ordering::Relaxed));
+        let now = self.board.now_us();
+        let after_tune = (0..TUNERS).any(|t| {
+            self.routing.port(t) == port
+                && (changing[t]
+                    || now
+                        .checked_sub(changed_us[t])
+                        .is_some_and(|age| age < UNTAGGED_AFTER_TUNE_US))
+        });
         for packet in transfer.chunks_exact_mut(ts::PACKET) {
             let packet: &mut [u8; ts::PACKET] = match packet.try_into() {
                 Ok(p) => p,
                 Err(_) => continue,
             };
             let Some(tuner) = self.routing.tuner(port, packet[0]) else {
+                let found = untagged.get_or_insert(ts::Untagged {
+                    packets: 0,
+                    byte: packet[0],
+                    after_tune,
+                });
+                found.packets += 1;
+                found.after_tune |= after_tune;
                 continue;
             };
             if !deliver[tuner] {
@@ -949,6 +1006,73 @@ impl Stream {
         Ok(())
     }
 
+    /// Takes the untagged packets of `port` that `dispatch` counted since the last call into
+    /// their episodes, and returns what `ts::UntaggedEpisodes` has to report. The poll serves
+    /// the port after this like after every other holder of the lock (see `service`).
+    fn take_untagged(&self, port: Port) -> Option<ts::UntaggedReport> {
+        let mut st = self.state(port).lock();
+        let found = st.untagged.take();
+        st.untagged_episodes.observe(self.board.now_us(), found)
+    }
+
+    /// Logs a report of `take_untagged`. Times are only as fine as the poll and the transfers,
+    /// which deliver up to [`TARGET_US`] after arrival.
+    fn log_untagged(&self, port: Port, report: ts::UntaggedReport) {
+        let after_tune = |e: &ts::Episode| {
+            if e.after_tune {
+                ", some shortly after a core of the port was woken, tuned or put to sleep"
+            } else {
+                ""
+            }
+        };
+        let now = self.board.now_us();
+        let ago_s = |at: u64| now.saturating_sub(at) / 1_000_000;
+        match report {
+            ts::UntaggedReport::Ongoing(e) => dev_warn!(
+                self.dev,
+                "port {:?}: {} packets without a tuner tag dropped in {} s and still arriving (first byte {:#04x}){}\n",
+                port,
+                e.packets,
+                (e.last_us - e.start_us) / 1_000_000,
+                e.byte,
+                after_tune(&e)
+            ),
+            ts::UntaggedReport::Ended(e, g) if g.episodes == 0 => dev_warn!(
+                self.dev,
+                "port {:?}: {} packets without a tuner tag dropped over {} ms (first byte {:#04x}){}\n",
+                port,
+                e.packets,
+                (e.last_us - e.start_us) / 1000,
+                e.byte,
+                after_tune(&e)
+            ),
+            ts::UntaggedReport::Ended(e, g) => dev_warn!(
+                self.dev,
+                "port {:?}: {} packets without a tuner tag dropped over {} ms (first byte {:#04x}){}; not logged before it: episodes {}, packets {}, after a core change {}, ended {} to {} s ago\n",
+                port,
+                e.packets,
+                (e.last_us - e.start_us) / 1000,
+                e.byte,
+                after_tune(&e),
+                g.episodes,
+                g.packets,
+                g.after_tune,
+                ago_s(g.first_us),
+                ago_s(g.last_us)
+            ),
+            ts::UntaggedReport::Gathered(g) => dev_warn!(
+                self.dev,
+                "port {:?}: packets without a tuner tag dropped and not logged yet: episodes {}, packets {}, after a core change {}, ended {} to {} s ago\n",
+                port,
+                g.episodes,
+                g.packets,
+                g.after_tune,
+                ago_s(g.first_us),
+                ago_s(g.last_us)
+            ),
+        }
+    }
+
     /// Logs the input overflows counted since the last call, when their total reaches a power of
     /// two, so that a persistent cause does not flood the log.
     fn report_overflows(&self) {
@@ -975,8 +1099,15 @@ impl platform::Poll for Stream {
             // Only fails once the device is gone, or on a TRANS_STATE that the completion of the
             // transfer judges anyway.
             let _ = self.deliver_filling(port);
-            // Completions that arrived while the port was locked are served now, as in `start`.
+            let untagged = self.take_untagged(port);
+            // Completions that arrived while the port was locked by either are served now, as in
+            // `start`.
             let _ = self.service(port);
+            // Logged with the port unlocked and served: a message can take milliseconds on a
+            // serial console.
+            if let Some(report) = untagged {
+                self.log_untagged(port, report);
+            }
         }
         self.report_overflows();
     }

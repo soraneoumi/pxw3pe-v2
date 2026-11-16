@@ -115,6 +115,215 @@ pub(crate) fn in_sync(tagged: usize, packets: usize) -> bool {
     packets < SYNC_SAMPLE || tagged * 2 >= packets
 }
 
+/// Quiet time after which an episode of untagged packets ends, in microseconds. Untagged packets
+/// that recur within it belong to the same episode, so a fault that comes and goes is logged as
+/// one episode rather than once per gap.
+pub(crate) const UNTAGGED_QUIET_US: u64 = 1_000_000;
+
+/// Age of a running episode at its first report, in microseconds; each later report comes at
+/// twice the age of the one before.
+const UNTAGGED_FIRST_REPORT_US: u64 = 1_000_000;
+
+/// Gap before an episode, after the end of the one before, that makes it isolated, in
+/// microseconds; also the shortest time between two lines about episodes that are not. An
+/// isolated episode, the kind the log is for, always gets a line of its own. Episodes closer
+/// together share lines, and the time between those doubles with each line, so that a fault that
+/// keeps recurring just past the quiet time is not logged once per episode.
+const UNTAGGED_LINE_INTERVAL_US: u64 = 60_000_000;
+
+/// Longest time between two lines about episodes that are not isolated, in microseconds, so that
+/// what a dense run left gathered is logged within an hour, or with the end of an episode that is
+/// running then.
+const UNTAGGED_MAX_LINE_INTERVAL_US: u64 = 3_600_000_000;
+
+/// Untagged packets of in-sync transfers found since the previous look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Untagged {
+    pub(crate) packets: u32,
+    /// Leading byte of the first of them.
+    pub(crate) byte: u8,
+    /// A demodulator core of the port had been woken, tuned or put to sleep shortly before one of
+    /// them was delivered: a core that restarts can send an untagged packet.
+    pub(crate) after_tune: bool,
+}
+
+/// One episode of untagged packets, as logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Episode {
+    pub(crate) start_us: u64,
+    /// The last look that found untagged packets.
+    pub(crate) last_us: u64,
+    pub(crate) packets: u64,
+    /// Leading byte of the episode's first untagged packet.
+    pub(crate) byte: u8,
+    /// Some of them came shortly after a core of the port was woken, tuned or put to sleep.
+    pub(crate) after_tune: bool,
+}
+
+/// Episodes that ended without a line of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Gathered {
+    pub(crate) episodes: u32,
+    pub(crate) packets: u64,
+    /// Episodes with packets that came shortly after a core change.
+    pub(crate) after_tune: u32,
+    /// The last look of the first and of the last of them.
+    pub(crate) first_us: u64,
+    pub(crate) last_us: u64,
+}
+
+impl Gathered {
+    fn add(&mut self, e: &Episode) {
+        if self.episodes == 0 {
+            self.first_us = e.last_us;
+        }
+        self.episodes += 1;
+        self.packets += e.packets;
+        self.after_tune += u32::from(e.after_tune);
+        self.last_us = e.last_us;
+    }
+}
+
+/// What to log about the untagged packets of a port. `Gathered` values are empty when nothing
+/// was gathered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UntaggedReport {
+    /// An episode is still going on.
+    Ongoing(Episode),
+    /// An episode ended, with the ones gathered since the previous line.
+    Ended(Episode, Gathered),
+    /// Episodes gathered since the previous line, logged once their line was due.
+    Gathered(Gathered),
+}
+
+/// Gathers the untagged packets of a port into episodes for the log: a line when an episode ends,
+/// and while it lasts one after 1, 2, 4, ... seconds. Lines about episodes that are not isolated
+/// ([`UNTAGGED_LINE_INTERVAL_US`]), whether they end or go on, come no sooner than the line
+/// interval allows, with what was gathered meanwhile. A persistent or recurring fault therefore
+/// does not flood the log.
+///
+/// The packets are dropped where they are found, since no tuner can be told from them. If they
+/// are a tuner's, its continuity check in user space would see losses with no other trace, unlike
+/// a lost sync or an input overflow, so the episodes are logged. Packets of a piece that the poll
+/// delivers before its transfer has enough packets to be judged (`in_sync`) are counted too, also
+/// if the completed transfer then turns out to be out of sync and restarts the port.
+#[derive(Debug, Default)]
+pub(crate) struct UntaggedEpisodes {
+    current: Option<Episode>,
+    /// When `current` is reported next while it lasts.
+    next_report_us: u64,
+    /// The last look of the episode that ended last.
+    last_end_us: Option<u64>,
+    /// When the next line about an episode that is not isolated may come, the time between such
+    /// lines, and what was gathered since the last line.
+    next_line_us: u64,
+    line_interval_us: u64,
+    gathered: Gathered,
+}
+
+impl UntaggedEpisodes {
+    pub(crate) const fn new() -> Self {
+        UntaggedEpisodes {
+            current: None,
+            next_report_us: 0,
+            last_end_us: None,
+            next_line_us: 0,
+            line_interval_us: UNTAGGED_LINE_INTERVAL_US,
+            gathered: Gathered {
+                episodes: 0,
+                packets: 0,
+                after_tune: 0,
+                first_us: 0,
+                last_us: 0,
+            },
+        }
+    }
+
+    /// Takes what one look at the port found at `now_us` and returns what to log, if anything.
+    /// `now_us` does not go back between calls.
+    pub(crate) fn observe(
+        &mut self,
+        now_us: u64,
+        found: Option<Untagged>,
+    ) -> Option<UntaggedReport> {
+        match (found, &mut self.current) {
+            (Some(f), None) => {
+                self.current = Some(Episode {
+                    start_us: now_us,
+                    last_us: now_us,
+                    packets: u64::from(f.packets),
+                    byte: f.byte,
+                    after_tune: f.after_tune,
+                });
+                self.next_report_us = now_us + UNTAGGED_FIRST_REPORT_US;
+                None
+            }
+            (Some(f), Some(e)) => {
+                e.last_us = now_us;
+                e.packets += u64::from(f.packets);
+                e.after_tune |= f.after_tune;
+                if now_us < self.next_report_us {
+                    return None;
+                }
+                // The next report is at the first doubled age past this one, also when a sparse
+                // episode was only seen again well after a report was due.
+                while self.next_report_us <= now_us {
+                    self.next_report_us = e.start_us + 2 * (self.next_report_us - e.start_us);
+                }
+                let e = *e;
+                if !self.isolated(&e) {
+                    if now_us < self.next_line_us {
+                        return None;
+                    }
+                    self.widen_lines();
+                }
+                self.next_line_us = now_us + self.line_interval_us;
+                Some(UntaggedReport::Ongoing(e))
+            }
+            (None, Some(e)) if now_us >= e.last_us + UNTAGGED_QUIET_US => {
+                let e = *e;
+                self.current = None;
+                let isolated = self.isolated(&e);
+                self.last_end_us = Some(e.last_us);
+                if isolated {
+                    self.line_interval_us = UNTAGGED_LINE_INTERVAL_US;
+                } else if now_us < self.next_line_us {
+                    self.gathered.add(&e);
+                    return None;
+                } else {
+                    self.widen_lines();
+                }
+                self.next_line_us = now_us + self.line_interval_us;
+                Some(UntaggedReport::Ended(
+                    e,
+                    core::mem::take(&mut self.gathered),
+                ))
+            }
+            (None, None) if self.gathered.episodes != 0 && now_us >= self.next_line_us => {
+                self.widen_lines();
+                self.next_line_us = now_us + self.line_interval_us;
+                Some(UntaggedReport::Gathered(core::mem::take(
+                    &mut self.gathered,
+                )))
+            }
+            (None, _) => None,
+        }
+    }
+
+    /// Doubles the time to the line after the next one, up to [`UNTAGGED_MAX_LINE_INTERVAL_US`].
+    fn widen_lines(&mut self) {
+        self.line_interval_us = (2 * self.line_interval_us).min(UNTAGGED_MAX_LINE_INTERVAL_US);
+    }
+
+    /// Whether `e` began at least the line interval after the previous episode ended.
+    fn isolated(&self, e: &Episode) -> bool {
+        match self.last_end_us {
+            None => true,
+            Some(end) => e.start_us >= end + UNTAGGED_LINE_INTERVAL_US,
+        }
+    }
+}
+
 /// Scrambling scheme of the ASIE5606, selected by its version register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scheme {
@@ -366,6 +575,331 @@ mod tests {
             // do not restart the stream.
             assert!(in_sync(packets - 10, packets));
         }
+    }
+
+    fn found(packets: u32, after_tune: bool) -> Option<Untagged> {
+        Some(Untagged {
+            packets,
+            byte: 0x00,
+            after_tune,
+        })
+    }
+
+    const POLL: u64 = 50_000;
+
+    /// Feeds an episode of `looks` looks with one untagged packet each, starting at `start`, and
+    /// then quiet looks until it is logged or gathered; returns the end report and the time.
+    fn burst(e: &mut UntaggedEpisodes, start: u64, looks: u64) -> (Option<UntaggedReport>, u64) {
+        for n in 0..looks {
+            assert_eq!(e.observe(start + n * POLL, found(1, false)), None);
+        }
+        let end = start + (looks - 1) * POLL + UNTAGGED_QUIET_US;
+        assert_eq!(e.observe(end - 1, None), None);
+        (e.observe(end, None), end)
+    }
+
+    #[test]
+    fn a_burst_is_reported_once_after_the_quiet_time() {
+        let mut e = UntaggedEpisodes::new();
+        // 200 ms of untagged packets, as in a short loss of the signal.
+        let (r, end) = burst(&mut e, 10_000_000, 5);
+        assert_eq!(
+            r,
+            Some(UntaggedReport::Ended(
+                Episode {
+                    start_us: 10_000_000,
+                    last_us: 10_000_000 + 4 * POLL,
+                    packets: 5,
+                    byte: 0x00,
+                    after_tune: false,
+                },
+                Gathered::default()
+            ))
+        );
+        // Over: nothing more until the next one.
+        for n in 1..2000 {
+            assert_eq!(e.observe(end + n * POLL, None), None);
+        }
+    }
+
+    #[test]
+    fn recurrences_within_the_quiet_time_join_the_episode() {
+        let mut e = UntaggedEpisodes::new();
+        assert_eq!(e.observe(0, found(1, false)), None);
+        assert_eq!(e.observe(UNTAGGED_QUIET_US - 1, found(2, true)), None);
+        let Some(UntaggedReport::Ended(ep, _)) = e.observe(2 * UNTAGGED_QUIET_US - 1, None) else {
+            panic!("ended");
+        };
+        assert_eq!(
+            (ep.packets, ep.last_us - ep.start_us, ep.after_tune),
+            (3, UNTAGGED_QUIET_US - 1, true)
+        );
+    }
+
+    #[test]
+    fn a_persistent_fault_is_reported_at_doubling_ages() {
+        let mut e = UntaggedEpisodes::new();
+        let mut ages = Durations::default();
+        let mut now = 0;
+        while now <= 10 * UNTAGGED_FIRST_REPORT_US {
+            if let Some(r) = e.observe(now, found(1, false)) {
+                let UntaggedReport::Ongoing(ep) = r else {
+                    panic!("{r:?}");
+                };
+                ages.push(ep.last_us - ep.start_us);
+            }
+            now += POLL;
+        }
+        assert_eq!(
+            ages.as_slice(),
+            &[1, 2, 4, 8].map(|n| n * UNTAGGED_FIRST_REPORT_US)
+        );
+        let Some(UntaggedReport::Ended(ep, _)) = e.observe(now + UNTAGGED_QUIET_US, None) else {
+            panic!("ended");
+        };
+        assert_eq!(ep.packets, 201);
+    }
+
+    #[test]
+    fn a_sparse_episode_is_reported_at_the_next_doubled_age() {
+        let mut e = UntaggedEpisodes::new();
+        let s = UNTAGGED_FIRST_REPORT_US;
+        assert_eq!(e.observe(0, found(1, false)), None);
+        assert_eq!(e.observe(s * 9 / 10, found(1, false)), None);
+        // Seen again only at 1.8 s: reported, and the next report is due at 2 s, not at 3.6 s or
+        // right away.
+        assert!(e.observe(s * 18 / 10, found(1, false)).is_some());
+        assert_eq!(e.observe(s * 19 / 10, found(1, false)), None);
+        assert!(e.observe(2 * s, found(1, false)).is_some());
+        // Seen again at 4.5 s: the 4 s report is due and the next one is at 8 s.
+        assert_eq!(e.observe(2 * s + s * 9 / 10, found(1, false)), None);
+        assert_eq!(e.observe(3 * s + s * 8 / 10, found(1, false)), None);
+        assert!(e.observe(4 * s + s / 2, found(1, false)).is_some());
+        assert_eq!(e.observe(5 * s + s / 4, found(1, false)), None);
+    }
+
+    /// A few values without an allocator.
+    #[derive(Default)]
+    struct Durations {
+        values: [u64; 8],
+        len: usize,
+    }
+
+    impl Durations {
+        fn push(&mut self, v: u64) {
+            self.values[self.len] = v;
+            self.len += 1;
+        }
+        fn as_slice(&self) -> &[u64] {
+            &self.values[..self.len]
+        }
+    }
+
+    #[test]
+    fn the_first_packet_byte_is_kept() {
+        let mut e = UntaggedEpisodes::new();
+        let at = |byte| {
+            Some(Untagged {
+                packets: 1,
+                byte,
+                after_tune: false,
+            })
+        };
+        assert_eq!(e.observe(0, at(0x46)), None);
+        assert_eq!(e.observe(POLL, at(0xFF)), None);
+        let Some(UntaggedReport::Ended(ep, _)) = e.observe(POLL + UNTAGGED_QUIET_US, None) else {
+            panic!("ended");
+        };
+        assert_eq!(ep.byte, 0x46);
+    }
+
+    #[test]
+    fn isolated_episodes_each_get_a_line() {
+        let mut e = UntaggedEpisodes::new();
+        let mut start = 0;
+        for _ in 0..5 {
+            let (r, end) = burst(&mut e, start, 4);
+            assert!(
+                matches!(r, Some(UntaggedReport::Ended(_, g)) if g == Gathered::default()),
+                "{r:?}"
+            );
+            // A quarter of an hour apart, like the background losses of a channel.
+            start = end + 15 * 60_000_000;
+        }
+    }
+
+    #[test]
+    fn recurring_episodes_share_lines_at_doubling_intervals() {
+        let mut e = UntaggedEpisodes::new();
+        // An episode every 1.5 s for an hour.
+        let mut lines = Durations::default();
+        let mut start = 0;
+        let mut total = 0;
+        let mut logged = 0;
+        while start < 3_600_000_000 {
+            let (r, end) = burst(&mut e, start, 2);
+            total += 2;
+            match r {
+                Some(UntaggedReport::Ended(ep, g)) => {
+                    lines.push(end);
+                    logged += ep.packets + g.packets;
+                }
+                None => {}
+                Some(r) => panic!("{r:?}"),
+            }
+            start = end + UNTAGGED_QUIET_US / 2;
+        }
+        // Each line comes at the first episode end after twice the time between the two before:
+        // 1, 2, 4, 8 and 16 minutes (one episode takes 1.55 s).
+        let at = lines.as_slice();
+        assert_eq!(at.len(), 6, "{at:?}");
+        for n in 1..at.len() {
+            let interval = (1 << (n - 1)) * UNTAGGED_LINE_INTERVAL_US;
+            let gap = at[n] - at[n - 1];
+            assert!(
+                gap >= interval && gap < interval + 2 * UNTAGGED_QUIET_US,
+                "line {n}: {gap}"
+            );
+        }
+        // Once it stops, what is left is logged when its line is due, and nothing is lost.
+        let mut now = start;
+        let rest = loop {
+            now += POLL;
+            if let Some(r) = e.observe(now, None) {
+                let UntaggedReport::Gathered(g) = r else {
+                    panic!("{r:?}");
+                };
+                break g;
+            }
+        };
+        assert_eq!(logged + rest.packets, total);
+        // The interval starts small again after a line with nothing gathered.
+        let (r, end) = burst(&mut e, now + 64 * UNTAGGED_LINE_INTERVAL_US, 1);
+        assert!(matches!(r, Some(UntaggedReport::Ended(_, g)) if g.episodes == 0));
+        let (r, end) = burst(&mut e, end + UNTAGGED_LINE_INTERVAL_US, 1);
+        assert!(
+            matches!(r, Some(UntaggedReport::Ended(_, g)) if g.episodes == 0),
+            "{r:?}"
+        );
+        let (r, _) = burst(&mut e, end + UNTAGGED_QUIET_US, 1);
+        assert_eq!(r, None);
+    }
+
+    #[test]
+    fn isolated_episodes_after_a_dense_run_get_their_own_lines() {
+        let mut e = UntaggedEpisodes::new();
+        // An hour of an episode every 1.5 s pushes the line interval up.
+        let mut start = 0;
+        while start < 3_600_000_000 {
+            let (_, end) = burst(&mut e, start, 2);
+            start = end + UNTAGGED_QUIET_US / 2;
+        }
+        // Then one every ten minutes: each is isolated and has a line, the first one with what
+        // was still gathered.
+        let mut gathered = 0;
+        for _ in 0..6 {
+            start += 10 * 60_000_000;
+            let (r, end) = burst(&mut e, start, 4);
+            let Some(UntaggedReport::Ended(ep, g)) = r else {
+                panic!("{r:?}");
+            };
+            assert_eq!(ep.start_us, start);
+            gathered += g.episodes;
+            start = end;
+        }
+        assert!(gathered > 0);
+    }
+
+    #[test]
+    fn long_recurring_episodes_do_not_flood_with_ongoing_lines() {
+        let mut e = UntaggedEpisodes::new();
+        // Untagged packets for 1.2 s, then 1.5 s of quiet, for an hour.
+        let mut lines = 0;
+        let mut seen = 0;
+        let mut now = 0;
+        let mut since = 0;
+        while now < 3_600_000_000 {
+            let on = now - since < 1_200_000;
+            if !on && now - since >= 1_200_000 + UNTAGGED_QUIET_US + 500_000 {
+                since = now;
+                continue;
+            }
+            match e.observe(now, if on { found(1, false) } else { None }) {
+                Some(UntaggedReport::Ongoing(ep)) => {
+                    lines += 1;
+                    seen = seen.max(ep.packets);
+                }
+                Some(UntaggedReport::Ended(..)) | Some(UntaggedReport::Gathered(_)) => lines += 1,
+                None => {}
+            }
+            now += POLL;
+        }
+        assert!(seen > 0);
+        assert!(lines <= 16, "{lines} lines");
+    }
+
+    #[test]
+    fn gathered_episodes_keep_their_count_times_and_tune_flag() {
+        let mut e = UntaggedEpisodes::new();
+        let (r, end) = burst(&mut e, 0, 1);
+        assert!(matches!(r, Some(UntaggedReport::Ended(..))));
+        // Two more within the line interval, one of them after a tune.
+        let s1 = end + UNTAGGED_QUIET_US;
+        assert_eq!(e.observe(s1, found(3, true)), None);
+        assert_eq!(e.observe(s1 + UNTAGGED_QUIET_US, None), None);
+        let s2 = s1 + 3 * UNTAGGED_QUIET_US;
+        assert_eq!(e.observe(s2, found(4, false)), None);
+        assert_eq!(e.observe(s2 + UNTAGGED_QUIET_US, None), None);
+        let mut now = s2 + UNTAGGED_QUIET_US;
+        let g = loop {
+            now += POLL;
+            if let Some(r) = e.observe(now, None) {
+                let UntaggedReport::Gathered(g) = r else {
+                    panic!("{r:?}");
+                };
+                break g;
+            }
+        };
+        assert_eq!(
+            g,
+            Gathered {
+                episodes: 2,
+                packets: 7,
+                after_tune: 1,
+                first_us: s1,
+                last_us: s2,
+            }
+        );
+        assert!(now >= end + UNTAGGED_LINE_INTERVAL_US);
+    }
+
+    #[test]
+    fn a_day_of_close_episodes_stays_within_a_few_dozen_lines() {
+        let mut e = UntaggedEpisodes::new();
+        // 100 ms of untagged packets every 50 s, looked at every 50 ms, gaps included.
+        let mut lines = 0;
+        let mut packets = 0;
+        let mut now = 0;
+        while now < 24 * 3_600_000_000 {
+            let on = now % 50_000_000 < 100_000;
+            match e.observe(now, if on { found(1, false) } else { None }) {
+                Some(UntaggedReport::Ended(ep, g)) => {
+                    lines += 1;
+                    packets += ep.packets + g.packets;
+                }
+                Some(UntaggedReport::Gathered(g)) => {
+                    lines += 1;
+                    packets += g.packets;
+                }
+                Some(UntaggedReport::Ongoing(_)) => panic!("100 ms episodes"),
+                None => {}
+            }
+            now += POLL;
+        }
+        // 1, 2, 4, ... 32 minutes apart, then hourly.
+        assert!((24..=32).contains(&lines), "{lines} lines");
+        // Nothing is lost but what is still gathered at the end of the day.
+        assert!(packets >= 2 * (24 * 3600 / 50 - 72), "{packets} packets");
     }
 
     /// Values computed with an independent derivation of the chip's key schedule (revealed).

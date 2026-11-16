@@ -448,7 +448,10 @@ impl Tuner {
 
 impl dvb::Frontend for Tuner {
     fn init(&self) -> Result {
-        self.core.set_asleep(self.index, false)?;
+        self.core.stream.begin_core_change(self.index);
+        let woken = self.core.set_asleep(self.index, false);
+        self.core.stream.end_core_change(self.index);
+        woken?;
         // A restarted core reacquires the channel it was tuned to, and what it sends meanwhile
         // has packets missing: it is not delivered before the demodulator has settled, as after
         // a tune. Without a tune since the load nothing is delivered before the first one.
@@ -463,7 +466,9 @@ impl dvb::Frontend for Tuner {
     // Closing stops the core, ends the LNB request and the session's LNA choice. The request is
     // withdrawn even if stopping the core failed.
     fn sleep(&self) -> Result {
+        self.core.stream.begin_core_change(self.index);
         let stopped = self.core.set_asleep(self.index, true);
+        self.core.stream.end_core_change(self.index);
         if self.satellite() {
             self.core.close_satellite(self.index);
             stopped.and(self.core.lnb.request(self.index, false))
@@ -479,7 +484,9 @@ impl dvb::Frontend for Tuner {
         // signal to deliver.
         self.core.stream.set_muted(self.index, true);
         self.locked_since_us.store(0, Ordering::Relaxed);
+        self.core.stream.begin_core_change(self.index);
         let result = self.core.tune(self.index, frequency, stream_id);
+        self.core.stream.end_core_change(self.index);
         self.tuned.store(result.is_ok(), Ordering::Relaxed);
         let tuned = result?;
         self.settle_us.store(tuned.settle_us, Ordering::Relaxed);
