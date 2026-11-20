@@ -9,6 +9,7 @@ mod dvb;
 mod frontend;
 mod hw;
 mod lnb;
+mod log;
 mod platform;
 mod proto;
 mod stream;
@@ -77,7 +78,7 @@ struct Pxw3pe {
     /// Checks the LNB supply periodically; its callback works on `lnb`, which is dropped later
     /// (and finds the supply disabled by then).
     poller: platform::Poller<lnb::Lnb>,
-    /// Delivers the packets of slow ports and reports input overflows; its callback works on
+    /// Delivers the packets of slow ports and logs the faults of the stream; its callback works on
     /// `stream`, which `PinnedDrop` quiesces first, so that it finds no running port any more.
     stream_poller: platform::Poller<stream::Stream>,
     stream: Arc<stream::Stream>,
@@ -151,12 +152,16 @@ impl pci::Driver for Pxw3pe {
             return Err(ENODEV);
         }
         // Undoes the enable, and clears bus mastering, on every failure from here on.
-        let enable = platform::PciEnabled::new(pdev)?;
+        let enable = platform::PciEnabled::new(pdev)
+            .inspect_err(|e| dev_err!(dev, "enabling the PCI device failed: {:?}\n", e))?;
         // A previous owner may have left bus mastering on, with a channel running.
         enable.clear_master();
-        let board = hw::Board::new(pdev)?;
-        bringup::mask_interrupts(&board)?;
-        bringup::init_bridge(&board)?;
+        let board = hw::Board::new(pdev)
+            .inspect_err(|e| dev_err!(dev, "mapping BAR 0 failed: {:?}\n", e))?;
+        bringup::mask_interrupts(&board)
+            .inspect_err(|e| dev_err!(dev, "masking the interrupts failed: {:?}\n", e))?;
+        bringup::init_bridge(&board)
+            .inspect_err(|e| dev_err!(dev, "bridge initialisation failed: {:?}\n", e))?;
         bringup::probe_i2c_engine(&board).inspect_err(|_| {
             dev_err!(
                 dev,
@@ -178,21 +183,24 @@ impl pci::Driver for Pxw3pe {
         })?;
         pdev.set_master();
         // SAFETY: No DMA mapping or allocation exists for the device yet.
-        unsafe { dma::Device::dma_set_mask_and_coherent(pdev, DmaMask::new::<32>())? };
+        let masked = unsafe { dma::Device::dma_set_mask_and_coherent(pdev, DmaMask::new::<32>()) };
+        masked.inspect_err(|e| dev_err!(dev, "setting the 32-bit DMA mask failed: {:?}\n", e))?;
 
         let mut power = PowerGuard {
             board: board.clone(),
             scrambler: None,
             armed: true,
         };
-        bringup::power_on(&board)?;
+        bringup::power_on(&board)
+            .inspect_err(|e| dev_err!(dev, "powering the chips up failed: {:?}\n", e))?;
         let scrambler = bringup::find_scrambler(&board).inspect_err(|_| {
             dev_err!(dev, "scrambler not found or of an unsupported version\n");
         })?;
         power.scrambler = Some(scrambler);
         // The state of the supply bit at power-up is unknown, and on this board a set bit is
         // 15 V on the antenna connector.
-        bringup::lnb_switch(&board, false)?;
+        bringup::lnb_switch(&board, false)
+            .inspect_err(|e| dev_err!(dev, "switching the LNB supply off failed: {:?}\n", e))?;
         let base = frontend::probe(&board).map_err(|e| {
             dev_err!(
                 dev,
@@ -202,16 +210,28 @@ impl pci::Driver for Pxw3pe {
             );
             ENODEV
         })?;
-        let routing = proto::ts::Routing::for_base(base).ok_or(EINVAL)?;
+        let routing = proto::ts::Routing::for_base(base)
+            .ok_or(EINVAL)
+            .inspect_err(|e| {
+                dev_err!(
+                    dev,
+                    "no routing for the demodulator base {:#04x}: {:?}\n",
+                    base,
+                    e
+                )
+            })?;
 
         let stream = stream::Stream::new(
             dev,
             board.clone(),
             routing,
             proto::ts::Descrambler::new(&proto::ts::SEED),
-        )?;
-        let lnb = lnb::Lnb::new(board.clone())?;
-        let core = frontend::Core::new(board.clone(), stream.clone(), routing, lnb.clone())?;
+        )
+        .inspect_err(|e| dev_err!(dev, "allocating the stream failed: {:?}\n", e))?;
+        let lnb = lnb::Lnb::new(board.clone())
+            .inspect_err(|e| dev_err!(dev, "allocating the LNB state failed: {:?}\n", e))?;
+        let core = frontend::Core::new(board.clone(), stream.clone(), routing, lnb.clone())
+            .inspect_err(|e| dev_err!(dev, "allocating the tuner state failed: {:?}\n", e))?;
         core.init_chips().map_err(|e| {
             dev_err!(
                 dev,
@@ -221,19 +241,27 @@ impl pci::Driver for Pxw3pe {
             );
             e.errno()
         })?;
-        bringup::load_seed(&board, scrambler)?;
+        bringup::load_seed(&board, scrambler)
+            .inspect_err(|e| dev_err!(dev, "loading the scrambler seed failed: {:?}\n", e))?;
 
-        let slot = chrdev::Slot::claim()?;
-        let card = card::CardDevice::new(board.clone(), &slot)?;
-        let lnb_device = lnb::LnbDevice::new(lnb.clone(), &slot)?;
+        let slot = chrdev::Slot::claim()
+            .inspect_err(|e| dev_err!(dev, "no free device node number: {:?}\n", e))?;
+        let card = card::CardDevice::new(board.clone(), &slot).inspect_err(|e| {
+            dev_err!(dev, "registering the card reader device failed: {:?}\n", e)
+        })?;
+        let lnb_device = lnb::LnbDevice::new(lnb.clone(), &slot)
+            .inspect_err(|e| dev_err!(dev, "registering the LNB device failed: {:?}\n", e))?;
         let nodes = Nodes {
             card,
             _lnb: lnb_device,
             _slot: slot,
         };
-        let reboot = platform::RebootHook::new()?;
-        let poller = platform::Poller::new(lnb.clone(), lnb::POLL_MS)?;
-        let stream_poller = platform::Poller::new(stream.clone(), stream::POLL_MS)?;
+        let reboot = platform::RebootHook::new()
+            .inspect_err(|e| dev_err!(dev, "allocating the reboot hook failed: {:?}\n", e))?;
+        let poller = platform::Poller::new(lnb.clone(), lnb::POLL_MS)
+            .inspect_err(|e| dev_err!(dev, "allocating the LNB poller failed: {:?}\n", e))?;
+        let stream_poller = platform::Poller::new(stream.clone(), stream::POLL_MS)
+            .inspect_err(|e| dev_err!(dev, "allocating the stream poller failed: {:?}\n", e))?;
         // The interrupt handler exists before any adapter can start a stream.
         let this = KBox::pin_init(
             try_pin_init!(Pxw3pe {
@@ -256,7 +284,14 @@ impl pci::Driver for Pxw3pe {
                 enable,
             }),
             GFP_KERNEL,
-        )?;
+        )
+        .inspect_err(|e| {
+            dev_err!(
+                dev,
+                "requesting the interrupt or allocating the driver state failed: {:?}\n",
+                e
+            )
+        })?;
         // From here on, `PinnedDrop` powers the card down on any failure.
         power.armed = false;
         // Everything the callback uses (card, LNB, stream) is complete now, and a frontend that
@@ -265,17 +300,38 @@ impl pci::Driver for Pxw3pe {
         // SAFETY: The state is pinned in its box, which is not freed before `PinnedDrop` has run,
         // and that unregisters the hook before any field is dropped. The only unregistration is
         // in `PinnedDrop`, which cannot run while probe still holds the state.
-        unsafe { this.reboot.register(this.as_ref())? };
+        let registered = unsafe { this.reboot.register(this.as_ref()) };
+        registered
+            .inspect_err(|e| dev_err!(dev, "registering the reboot hook failed: {:?}\n", e))?;
         // The callback only needs `lnb`, which is complete.
         this.poller.start();
         // The interrupt handler is registered, and no port runs before an adapter exists.
         this.stream_poller.start();
         for index in 0..4 {
-            let tuner = frontend::Tuner::new(index, this.core.clone())?;
+            let tuner = frontend::Tuner::new(index, this.core.clone())
+                .inspect_err(|e| dev_err!(dev, "allocating tuner {} failed: {:?}\n", index, e))?;
             let adapter =
-                dvb::Adapter::register(dev, &THIS_MODULE, &frontend::Tuner::info(index), tuner)?;
+                dvb::Adapter::register(dev, &THIS_MODULE, &frontend::Tuner::info(index), tuner)
+                    .inspect_err(|e| {
+                        dev_err!(
+                            dev,
+                            "registering the DVB adapter of tuner {} failed: {:?}\n",
+                            index,
+                            e
+                        )
+                    })?;
             dev_info!(dev, "tuner {} is DVB adapter {}\n", index, adapter.number());
-            this.adapters.lock().push(adapter, GFP_KERNEL)?;
+            this.adapters
+                .lock()
+                .push(adapter, GFP_KERNEL)
+                .inspect_err(|e| {
+                    dev_err!(
+                        dev,
+                        "storing the DVB adapter of tuner {} failed: {:?}\n",
+                        index,
+                        e
+                    )
+                })?;
         }
         Ok(this)
     }

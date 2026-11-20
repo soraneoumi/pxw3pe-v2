@@ -317,6 +317,12 @@ pub(crate) struct Status {
     /// C/N in 0.001 dB; `None` while the demodulator has no lock, and when it reports no
     /// measurement.
     pub(crate) cnr_mdb: Option<i32>,
+    /// Error statistics of the layers (`tc::errors_t`, `tc::errors_s`); `None` while the
+    /// demodulator has no lock.
+    pub(crate) errors: Option<[tc::LayerErrors; 3]>,
+    /// Satellite: the demodulator is locked, but the TMCC list does not name the selected TSID,
+    /// so `FE_HAS_LOCK` is not reported.
+    pub(crate) tsid_missing: bool,
 }
 
 /// Status of the ISDB-S core at `addr`, tuned to the TSID `tsid` (`None` for any TS).
@@ -325,8 +331,8 @@ pub(crate) struct Status {
 /// delivers the transponder's first TS if the selected one is not carried there. With a TSID
 /// selected, `FE_HAS_LOCK` therefore also requires the TMCC TSID list to name it, so that a
 /// stream the transponder does not carry reports no lock instead of another stream's packets.
-/// The C/N is read whenever the demodulator is locked: it measures the
-/// transponder, which is received either way.
+/// The C/N and the error statistics are read whenever the demodulator is locked: they measure
+/// the transponder, which is received either way.
 pub(crate) fn status_s<H: Hw>(
     hw: &mut H,
     addr: u8,
@@ -336,31 +342,44 @@ pub(crate) fn status_s<H: Hw>(
     let c5 = read_reg(hw, addr, tc::REG_S_TMCC)?;
     let mut fe_status = tc::status_s(c3, c5);
     let mut cnr_mdb = None;
+    let mut errors = None;
+    let mut tsid_missing = false;
     if fe_status & tc::FE_HAS_LOCK != 0 {
         let mut raw = [0; tc::CN_S_LEN];
         hw.demod_read(addr, tc::REG_CN_S, &mut raw)
             .map_err(Error::Bus)?;
         cnr_mdb = tc::cn_s_mdb(u16::from_be_bytes(raw));
+        let mut raw = [0; tc::S_ERRORS_LEN];
+        hw.demod_read(addr, tc::REG_S_ERRORS, &mut raw)
+            .map_err(Error::Bus)?;
+        errors = Some(tc::errors_s(&raw));
         if let Some(tsid) = tsid {
             let mut list = [0; tc::TSID_LIST_LEN];
             hw.demod_read(addr, tc::REG_S_TSID_LIST, &mut list)
                 .map_err(Error::Bus)?;
             if !tc::tsid_listed(&list, tsid) {
                 fe_status &= !tc::FE_HAS_LOCK;
+                tsid_missing = true;
             }
         }
     }
-    Ok(Status { fe_status, cnr_mdb })
+    Ok(Status {
+        fe_status,
+        cnr_mdb,
+        errors,
+        tsid_missing,
+    })
 }
 
-/// Status of the ISDB-T core at `addr`. The C/N is read only with lock, after the statistics latch
-/// that is written before every statistics read.
+/// Status of the ISDB-T core at `addr`. The C/N and the error statistics are read only with lock,
+/// after the statistics latch that is written before every statistics read.
 pub(crate) fn status_t<H: Hw>(hw: &mut H, addr: u8) -> Result<Status, Error<H::Error>> {
     let r96 = read_reg(hw, addr, tc::REG_T_LOCK)?;
     let r80 = read_reg(hw, addr, tc::REG_T_STATUS)?;
     let rb0 = read_reg(hw, addr, tc::REG_T_MODE)?;
     let fe_status = tc::status_t(r96, r80, rb0);
     let mut cnr_mdb = None;
+    let mut errors = None;
     if fe_status & tc::FE_HAS_LOCK != 0 {
         let (reg, value) = tc::LATCH_T_STATS;
         hw.demod_write(addr, reg, value).map_err(Error::Bus)?;
@@ -369,8 +388,17 @@ pub(crate) fn status_t<H: Hw>(hw: &mut H, addr: u8) -> Result<Status, Error<H::E
             .map_err(Error::Bus)?;
         let [b2, b1, b0] = raw;
         cnr_mdb = tc::cn_t_mdb(u32::from_be_bytes([0, b2, b1, b0]));
+        let mut raw = [0; tc::T_ERRORS_LEN];
+        hw.demod_read(addr, tc::REG_T_ERRORS, &mut raw)
+            .map_err(Error::Bus)?;
+        errors = Some(tc::errors_t(&raw));
     }
-    Ok(Status { fe_status, cnr_mdb })
+    Ok(Status {
+        fe_status,
+        cnr_mdb,
+        errors,
+        tsid_missing: false,
+    })
 }
 
 #[cfg(test)]
@@ -999,18 +1027,42 @@ mod tests {
         hw.set_demod(0x11, 0xC5, 0x01);
         hw.set_demod(0x11, 0xBC, 0x10);
         hw.set_demod(0x11, 0xBD, 0x31);
+        // High layer 3 errors in 49152 packets (0xEB..0xEF), low layer none (0xF0..0xF4).
+        for (i, b) in [0x00, 0x00, 0x03, 0xC0, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00]
+            .into_iter()
+            .enumerate()
+        {
+            hw.set_demod(0x11, 0xEB + i as u8, b);
+        }
         let status = status_s(&mut hw, 0x11, None).unwrap();
         assert_eq!(status.fe_status, tc::status_s(0x00, 0x01));
         assert_ne!(status.fe_status & tc::FE_HAS_LOCK, 0);
         assert_eq!(status.cnr_mdb, tc::cn_s_mdb(0x1031));
         assert!(status.cnr_mdb.is_some());
-        // One burst of two registers for the C/N, after the two status reads.
+        assert_eq!(
+            status.errors,
+            Some([
+                tc::LayerErrors {
+                    errors: 3,
+                    packets: 49_152
+                },
+                tc::LayerErrors {
+                    errors: 0,
+                    packets: 49_152
+                },
+                tc::LayerErrors::default(),
+            ])
+        );
+        assert!(!status.tsid_missing);
+        // One burst of two registers for the C/N and one of ten for the error statistics, after
+        // the two status reads.
         assert_eq!(
             hw.log,
             [
                 DemodRead(0x11, 0xC3, 1),
                 DemodRead(0x11, 0xC5, 1),
                 DemodRead(0x11, 0xBC, 2),
+                DemodRead(0x11, 0xEB, 10),
             ]
         );
 
@@ -1022,6 +1074,7 @@ mod tests {
         assert_eq!(status.fe_status, tc::status_s(0x10, 0x03));
         assert_eq!(status.fe_status & tc::FE_HAS_LOCK, 0);
         assert_eq!(status.cnr_mdb, None);
+        assert_eq!(status.errors, None);
         assert_eq!(hw.log.len(), 2);
     }
 
@@ -1038,34 +1091,42 @@ mod tests {
         };
         let locked = tc::status_s(0x00, 0x01);
 
-        // A listed TSID: locked, the list read in one burst after the C/N.
+        // A listed TSID: locked, the list read in one burst after the C/N and the error
+        // statistics.
         let mut hw = Fake::new();
         bs15(&mut hw);
         let status = status_s(&mut hw, 0x11, Some(0x48F3)).unwrap();
         assert_eq!(status.fe_status, locked);
         assert_eq!(status.cnr_mdb, tc::cn_s_mdb(0x1031));
+        assert!(status.errors.is_some());
+        assert!(!status.tsid_missing);
         assert_eq!(
             hw.log,
             [
                 DemodRead(0x11, 0xC3, 1),
                 DemodRead(0x11, 0xC5, 1),
                 DemodRead(0x11, 0xBC, 2),
+                DemodRead(0x11, 0xEB, 10),
                 DemodRead(0x11, 0xCE, 16),
             ]
         );
 
-        // A TSID the transponder does not carry: everything but the lock, with the C/N of the
-        // transponder.
+        // A TSID the transponder does not carry: everything but the lock, with the C/N and the
+        // error statistics of the transponder, and the reason for the missing lock.
         let mut hw = Fake::new();
         bs15(&mut hw);
         let status = status_s(&mut hw, 0x11, Some(0x40F0)).unwrap();
         assert_eq!(status.fe_status, locked & !tc::FE_HAS_LOCK);
         assert_eq!(status.cnr_mdb, tc::cn_s_mdb(0x1031));
+        assert!(status.errors.is_some());
+        assert!(status.tsid_missing);
 
         // Any TS: the list is not read.
         let mut hw = Fake::new();
         bs15(&mut hw);
-        assert_eq!(status_s(&mut hw, 0x11, None).unwrap().fe_status, locked);
+        let status = status_s(&mut hw, 0x11, None).unwrap();
+        assert_eq!(status.fe_status, locked);
+        assert!(!status.tsid_missing);
         assert!(!hw.log.contains(&DemodRead(0x11, 0xCE, 16)));
 
         // Without the demodulator's lock nothing beyond the status registers is read.
@@ -1075,6 +1136,8 @@ mod tests {
         let status = status_s(&mut hw, 0x11, Some(0x40F1)).unwrap();
         assert_eq!(status.fe_status, tc::status_s(0x10, 0x01));
         assert_eq!(status.cnr_mdb, None);
+        assert_eq!(status.errors, None);
+        assert!(!status.tsid_missing);
         assert_eq!(hw.log.len(), 2);
     }
 
@@ -1089,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn status_t_latches_before_reading_the_c_n_with_lock() {
+    fn status_t_latches_before_reading_the_c_n_and_the_errors_with_lock() {
         let mut hw = Fake::new();
         // Full lock in 0x96 and mode register 0xB0 = 9 (>= 8); 0x8B..0x8D = 0x00DA4C.
         hw.set_demod(0x10, 0x96, 0xE0);
@@ -1097,20 +1160,45 @@ mod tests {
         hw.set_demod(0x10, 0x8B, 0x00);
         hw.set_demod(0x10, 0x8C, 0xDA);
         hw.set_demod(0x10, 0x8D, 0x4C);
+        // Layer A 2 of 512 packets uncorrected, B none of 512, C none of 512.
+        for (i, b) in [0, 0, 2, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0]
+            .into_iter()
+            .enumerate()
+        {
+            hw.set_demod(0x10, 0x9D + i as u8, b);
+        }
         let status = status_t(&mut hw, 0x10).unwrap();
         assert_eq!(status.fe_status, tc::status_t(0xE0, 0x00, 0x09));
         assert_ne!(status.fe_status & tc::FE_HAS_LOCK, 0);
         assert_eq!(status.cnr_mdb, tc::cn_t_mdb(0x0000_DA4C));
         assert!(status.cnr_mdb.is_some());
+        let clean = tc::LayerErrors {
+            errors: 0,
+            packets: 512,
+        };
+        assert_eq!(
+            status.errors,
+            Some([
+                tc::LayerErrors {
+                    errors: 2,
+                    packets: 512
+                },
+                clean,
+                clean
+            ])
+        );
+        assert!(!status.tsid_missing);
         assert_eq!(
             hw.log,
             [
                 DemodRead(0x10, 0x96, 1),
                 DemodRead(0x10, 0x80, 1),
                 DemodRead(0x10, 0xB0, 1),
-                // The statistics latch comes before the burst of the three C/N bytes.
+                // The statistics latch comes before the burst of the three C/N bytes, which the
+                // burst of the error statistics follows.
                 DemodWrite(0x10, 0xBA, 0x00),
                 DemodRead(0x10, 0x8B, 3),
+                DemodRead(0x10, 0x9D, 15),
             ]
         );
     }
@@ -1124,7 +1212,8 @@ mod tests {
         assert_eq!(status.fe_status & tc::FE_HAS_LOCK, 0);
         assert_ne!(status.fe_status & tc::FE_HAS_SIGNAL, 0);
         assert_eq!(status.cnr_mdb, None);
-        // Neither the latch nor the C/N registers are touched without lock.
+        assert_eq!(status.errors, None);
+        // Neither the latch nor the statistics registers are touched without lock.
         assert_eq!(
             hw.log,
             [
@@ -1144,7 +1233,9 @@ mod tests {
             status,
             Status {
                 fe_status: 0,
-                cnr_mdb: None
+                cnr_mdb: None,
+                errors: None,
+                tsid_missing: false,
             }
         );
     }
@@ -1161,22 +1252,25 @@ mod tests {
             assert_eq!(status_s(&mut hw, 0x11, None), Err(Error::Bus(Fail(n))));
             assert_eq!(hw.calls, n + 1);
         }
-        // With lock, a failure of the C/N burst (or of the latch before it) is an error too.
-        for n in [3, 4] {
+        // With lock, a failure of the C/N or error burst (or of the latch before them) is an error
+        // too.
+        for n in [3, 4, 5] {
             let mut hw = Fake::failing_at(n);
             hw.set_demod(0x10, 0x96, 0xE0);
             hw.set_demod(0x10, 0xB0, 0x09);
             assert_eq!(status_t(&mut hw, 0x10), Err(Error::Bus(Fail(n))));
         }
-        let mut hw = Fake::failing_at(2);
-        hw.set_demod(0x11, 0xC5, 0x01);
-        assert_eq!(status_s(&mut hw, 0x11, None), Err(Error::Bus(Fail(2))));
+        for n in [2, 3] {
+            let mut hw = Fake::failing_at(n);
+            hw.set_demod(0x11, 0xC5, 0x01);
+            assert_eq!(status_s(&mut hw, 0x11, None), Err(Error::Bus(Fail(n))));
+        }
         // With lock and a TSID, so is a failure of the TSID list burst.
-        let mut hw = Fake::failing_at(3);
+        let mut hw = Fake::failing_at(4);
         hw.set_demod(0x11, 0xC5, 0x01);
         assert_eq!(
             status_s(&mut hw, 0x11, Some(0x40F1)),
-            Err(Error::Bus(Fail(3)))
+            Err(Error::Bus(Fail(4)))
         );
     }
 

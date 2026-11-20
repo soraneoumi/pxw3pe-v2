@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! The TC90522 demodulator: register sequences, status decoding and C/N conversion.
+//! The TC90522 demodulator: register sequences, status decoding, C/N conversion and error
+//! statistics.
 //!
 //! Data and pure functions only. Each demodulator core is one I2C slave; ISDB-T cores sit at even
 //! and ISDB-S cores at odd positions of a chip. The caller performs the transactions, so the same
@@ -299,6 +300,68 @@ pub(crate) fn cn_t_mdb(raw: u32) -> Option<i32> {
         return None;
     }
     Some(cn_mdb(&CN_TABLE_T, raw))
+}
+
+/// The error statistics of one layer: the error count of its last completed measurement, which
+/// covers `packets` packets. What an error is differs between the two systems ([`errors_t`],
+/// [`errors_s`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerErrors {
+    pub(crate) errors: u32,
+    pub(crate) packets: u32,
+}
+
+/// ISDB-T register of the first byte of the error statistics: [`T_ERRORS_LEN`] bytes read in
+/// one burst, after [`LATCH_T_STATS`] (the latch written before the C/N read covers both).
+pub(crate) const REG_T_ERRORS: u8 = 0x9D;
+/// Number of bytes of the ISDB-T error statistics.
+pub(crate) const T_ERRORS_LEN: usize = 15;
+/// ISDB-S register of the first byte of the error statistics: [`S_ERRORS_LEN`] bytes read in
+/// one burst.
+pub(crate) const REG_S_ERRORS: u8 = 0xEB;
+/// Number of bytes of the ISDB-S error statistics.
+pub(crate) const S_ERRORS_LEN: usize = 10;
+
+fn be24(b: &[u8]) -> u32 {
+    u32::from_be_bytes([0, b[0], b[1], b[2]])
+}
+
+fn be16(b: &[u8]) -> u32 {
+    u32::from(u16::from_be_bytes([b[0], b[1]]))
+}
+
+/// Error statistics of layers A, B and C of an ISDB-T core, from the burst at [`REG_T_ERRORS`]:
+/// three 24-bit big-endian error counts (0x9D..0xA5), then three 16-bit big-endian measurement
+/// lengths in packets (0xA6..0xAB), which read 512 each (measured on the card).
+///
+/// An error count is the number of packets of the layer's last completed measurement that the
+/// decoder could not correct and did not output (measured on the card): it reads 512 of 512
+/// without a signal, 0 on a clean channel, and on a weak channel it follows the packets missing
+/// from the stream. A measurement of a 12-segment 64QAM 3/4 layer takes 46 ms, of a one-segment
+/// QPSK 2/3 layer 1.85 s (measured on the card).
+pub(crate) fn errors_t(raw: &[u8; T_ERRORS_LEN]) -> [LayerErrors; 3] {
+    core::array::from_fn(|layer| LayerErrors {
+        errors: be24(&raw[3 * layer..]),
+        packets: be16(&raw[9 + 2 * layer..]),
+    })
+}
+
+/// Error statistics of the high and low layer of an ISDB-S core, from the burst at
+/// [`REG_S_ERRORS`]: per layer a 24-bit big-endian error count and a 16-bit big-endian
+/// measurement length, high layer first. The length reads 49152 and a measurement takes about
+/// 1.7 s (measured on the card). The third entry, for which the core has no layer, is zero.
+///
+/// Unlike an ISDB-T core's, this count is not of lost packets: it includes errors the decoder
+/// corrects. It read up to 1319 on a transponder received at 9 dB while 15 s of its stream had
+/// no continuity error, 0 on one received at 16 dB, and 49152 of 49152 on one that cannot be
+/// decoded (measured on the card). It tells how close the reception is to losing packets, not
+/// that it does.
+pub(crate) fn errors_s(raw: &[u8; S_ERRORS_LEN]) -> [LayerErrors; 3] {
+    let layer = |b: &[u8]| LayerErrors {
+        errors: be24(b),
+        packets: be16(&b[3..]),
+    };
+    [layer(&raw[..5]), layer(&raw[5..]), LayerErrors::default()]
 }
 
 #[cfg(test)]
@@ -643,5 +706,55 @@ mod tests {
         check(0x0100_0000);
         check(u32::MAX - 1);
         check(u32::MAX);
+    }
+
+    #[test]
+    fn error_statistics_t_are_three_counts_then_three_lengths() {
+        let raw = [
+            0x00, 0x00, 0x05, // A: 5
+            0x01, 0x02, 0x03, // B: 0x010203
+            0x00, 0x02, 0x00, // C: 512
+            0x02, 0x00, // A: 512 packets
+            0x01, 0xFF, // B: 511
+            0x02, 0x00, // C: 512
+        ];
+        assert_eq!(
+            errors_t(&raw),
+            [
+                LayerErrors {
+                    errors: 5,
+                    packets: 512
+                },
+                LayerErrors {
+                    errors: 0x01_0203,
+                    packets: 511
+                },
+                LayerErrors {
+                    errors: 512,
+                    packets: 512
+                },
+            ]
+        );
+        assert_eq!(errors_t(&[0; T_ERRORS_LEN]), [LayerErrors::default(); 3]);
+    }
+
+    #[test]
+    fn error_statistics_s_are_count_and_length_per_layer() {
+        // High: 49152 of 49152; low: 0x123456 of 0xBEEF.
+        let raw = [0x00, 0xC0, 0x00, 0xC0, 0x00, 0x12, 0x34, 0x56, 0xBE, 0xEF];
+        assert_eq!(
+            errors_s(&raw),
+            [
+                LayerErrors {
+                    errors: 49_152,
+                    packets: 49_152
+                },
+                LayerErrors {
+                    errors: 0x12_3456,
+                    packets: 0xBEEF
+                },
+                LayerErrors::default(),
+            ]
+        );
     }
 }

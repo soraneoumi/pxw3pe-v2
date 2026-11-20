@@ -6,8 +6,8 @@
  * The supply delivers 15 V to the antenna connector. It is switched only through the two ISDB-S
  * DVB frontends: FE_SET_VOLTAGE with SEC_VOLTAGE_13 or SEC_VOLTAGE_18 requests it, and
  * SEC_VOLTAGE_OFF or closing the frontend withdraws the request. It is on while either frontend
- * requests it. This device reports the state of the supply, and gives raw access to the
- * board's hardware for testing (the last three calls below).
+ * requests it. This device reports the state of the supply, reads and sets the driver's log
+ * level, and gives raw access to the board's hardware for testing (the last three calls below).
  *
  * Errors common to all calls: ENODEV once the driver has switched the supply off for good (the
  * board is being removed or the system is restarting; an open file stays valid and keeps
@@ -58,6 +58,29 @@ struct pxw3pe_lnb_status {
  * reading the power-good bit failed on the I2C bus.
  */
 #define PXW3PE_LNB_GET_STATUS _IOR(PXW3PE_LNB_IOC, 0x10, struct pxw3pe_lnb_status)
+
+/*
+ * Log levels: what the driver writes to the kernel log. Each level includes the ones before it.
+ * ERRORS: data was lost or an operation failed; always logged.
+ * NOTICES: something worth knowing happened without loss or failure, or was recovered from.
+ * INFO: routine operation.
+ */
+#define PXW3PE_LOG_ERRORS 0
+#define PXW3PE_LOG_NOTICES 1
+#define PXW3PE_LOG_INFO 2
+
+struct pxw3pe_log_level {
+	__u32 level;
+};
+
+/*
+ * Report and set the log level. The level is the driver's, one for all boards, whichever board's
+ * device is used; it starts at PXW3PE_LOG_ERRORS at every load of the driver. No privilege is
+ * needed beyond opening this device. Errors: ENODEV; SET fails with EINVAL for a value that is
+ * no log level.
+ */
+#define PXW3PE_GET_LOG_LEVEL _IOR(PXW3PE_LNB_IOC, 0x20, struct pxw3pe_log_level)
+#define PXW3PE_SET_LOG_LEVEL _IOW(PXW3PE_LNB_IOC, 0x21, struct pxw3pe_log_level)
 
 /*
  * Raw hardware access for testing. Each call needs CAP_SYS_RAWIO (EPERM otherwise). A wrong

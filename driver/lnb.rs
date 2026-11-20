@@ -13,17 +13,20 @@
 //! node that belongs to no frontend. These calls take the I2C bus as the driver does, so they
 //! never split a gateway access, but they can come between two accesses of a driver sequence,
 //! and nothing the driver knows about the chips is updated by them.
+//!
+//! The node also reads and sets the driver's log level (`log.rs`), which is one for all boards.
 
 use crate::{
     bringup, chrdev,
     hw::{BAR0_SIZE, Board, GATE_MAX},
+    log::{self, Level},
     platform,
-    proto::i2c,
+    proto::{episodes::Source, i2c, tally::Failures},
 };
 use core::ffi::{c_long, c_uint, c_ulong, c_void};
 use kernel::{
     c_str,
-    ioctl::{_IOR, _IOWR},
+    ioctl::{_IOR, _IOW, _IOWR},
     new_mutex,
     prelude::*,
     str::CStr,
@@ -63,6 +66,9 @@ struct State {
     on_since_us: u64,
     /// Consecutive samples without power good.
     bad_samples: u8,
+    /// Switches and power-good reads of the checks that failed.
+    switch_failures: Source<Failures<Error>>,
+    status_failures: Source<Failures<Error>>,
 }
 
 /// The supply of one board.
@@ -89,6 +95,8 @@ impl Lnb {
                     fault: false,
                     on_since_us: 0,
                     bad_samples: 0,
+                    switch_failures: Source::new(),
+                    status_failures: Source::new(),
                 }),
             }),
             GFP_KERNEL,
@@ -137,11 +145,23 @@ impl Lnb {
             return Err(ENODEV);
         }
         state.wanted[satellite] = on;
+        let switch = |state: &mut State, on: bool| {
+            self.apply(state, on).inspect_err(|e| {
+                pr_warn!(
+                    "LNB supply: switching {} for satellite tuner {} failed: {:?}\n",
+                    if on { "on" } else { "off" },
+                    satellite,
+                    e
+                );
+            })
+        };
         if !state.wanted.iter().any(|&w| w) {
             // Both requests are withdrawn, which also ends a fault.
-            state.fault = false;
+            if core::mem::take(&mut state.fault) && log::enabled(Level::Notice) {
+                pr_notice!("LNB supply: fault cleared, both requests withdrawn\n");
+            }
             if state.on != Some(false) {
-                self.apply(&mut state, false)?;
+                switch(&mut state, false)?;
             }
             return Ok(());
         }
@@ -150,7 +170,7 @@ impl Lnb {
             return if on { Err(EIO) } else { Ok(()) };
         }
         if state.on != Some(true) {
-            self.apply(&mut state, true)?;
+            switch(&mut state, true)?;
         }
         Ok(())
     }
@@ -162,12 +182,33 @@ impl Lnb {
     /// brings the supply in line with what it should be: off once disabled, after a short, or
     /// without a request; on otherwise. A supply that has then been on for the settle time and
     /// reports no power good in [`BAD_SAMPLES`] consecutive samples is switched off, and stays
-    /// off until both requests have been withdrawn.
+    /// off until both requests have been withdrawn. Failed switches and reads are logged in
+    /// episodes, so that a supply that keeps failing does not flood the log.
     fn check(&self) {
-        let mut state = self.state.lock();
+        let now = self.board.now_us();
+        let (switch, status) = {
+            let mut state = self.state.lock();
+            self.check_locked(&mut state);
+            (
+                state.switch_failures.look(now),
+                state.status_failures.look(now),
+            )
+        };
+        if let Some(r) = switch {
+            pr_warn!("LNB supply: switch {}\n", r.line(now));
+        }
+        if let Some(r) = status {
+            pr_warn!("LNB supply: power-good read {}\n", r.line(now));
+        }
+    }
+
+    /// The body of [`Lnb::check`]; `state` is the locked state.
+    fn check_locked(&self, state: &mut State) {
         let target = !state.disabled && !state.fault && state.wanted.iter().any(|&w| w);
         if state.on != Some(target) {
-            let _ = self.apply(&mut state, target);
+            if let Err(e) = self.apply(state, target) {
+                state.switch_failures.note(Failures::one(e));
+            }
             return;
         }
         if !target || self.board.now_us().saturating_sub(state.on_since_us) < SETTLE_US {
@@ -175,14 +216,14 @@ impl Lnb {
         }
         // A failed read counts as neither a good nor a bad sample.
         match bringup::lnb_status(&self.board) {
-            Err(_) => {}
+            Err(e) => state.status_failures.note(Failures::one(e)),
             Ok(true) => state.bad_samples = 0,
             Ok(false) => {
                 state.bad_samples += 1;
                 if state.bad_samples >= BAD_SAMPLES {
                     state.fault = true;
                     pr_err!("LNB supply reports no power good, switched off\n");
-                    if self.apply(&mut state, false).is_err() {
+                    if self.apply(state, false).is_err() {
                         pr_warn!("LNB supply may still be on\n");
                     }
                 }
@@ -224,8 +265,26 @@ impl Lnb {
             RAW_REG => self.raw(user, Self::raw_reg),
             RAW_I2C => self.raw(user, Self::raw_i2c),
             RAW_GATE => self.raw(user, Self::raw_gate),
+            GET_LOG_LEVEL => {
+                self.require_live()?;
+                user.writer().write(&LogLevelArg { level: log::get() })
+            }
+            SET_LOG_LEVEL => {
+                self.require_live()?;
+                let arg: LogLevelArg = user.reader().read()?;
+                log::set(arg.level)
+            }
             _ => Err(ENOTTY),
         }
+    }
+
+    /// Fails with `ENODEV` once the supply is disabled for good, as every call of the node does.
+    /// The log level needs no privilege beyond opening the node.
+    fn require_live(&self) -> Result {
+        if self.state.lock().disabled {
+            return Err(ENODEV);
+        }
+        Ok(())
     }
 
     /// Runs one of the raw access calls: checks the caller's privilege and that the board is
@@ -352,6 +411,22 @@ const _: () = assert!(core::mem::size_of::<StatusArg>() == 4);
 unsafe impl AsBytes for StatusArg {}
 
 const GET_STATUS: u32 = _IOR::<StatusArg>(IOC, 0x10);
+
+#[repr(C)]
+struct LogLevelArg {
+    level: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<LogLevelArg>() == 4);
+
+// SAFETY: A `repr(C)` struct of one integer: no padding, every byte initialised, and every bit
+// pattern is valid.
+unsafe impl AsBytes for LogLevelArg {}
+// SAFETY: As above.
+unsafe impl FromBytes for LogLevelArg {}
+
+const GET_LOG_LEVEL: u32 = _IOR::<LogLevelArg>(IOC, 0x20);
+const SET_LOG_LEVEL: u32 = _IOW::<LogLevelArg>(IOC, 0x21);
 
 /// Data bytes of a raw I2C or gateway call.
 const RAW_DATA: usize = 16;

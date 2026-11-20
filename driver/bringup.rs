@@ -158,12 +158,21 @@ pub(crate) fn power_on(board: &Board) -> Result {
 }
 
 /// Power-down: the demodulator reset is asserted first and kept asserted, then the chip power is
-/// cut, the mirror image of power-on.
+/// cut, the mirror image of power-on. Both steps are attempted whatever happens to the first.
 pub(crate) fn power_off(board: &Board) {
     sleep_ms(10);
-    let _ = board.set_gpio(0, 1);
+    let reset = board.set_gpio(0, 1);
     sleep_ms(10);
-    let _ = board.set_gpio_ex(1, 1);
+    let power = board.set_gpio_ex(1, 1);
+    // The GPIO writes fail only once the device is unbound.
+    let failed = match (reset, power) {
+        (None, _) => Some("the demodulator reset was not asserted"),
+        (_, None) => Some("the chip power was not cut"),
+        _ => None,
+    };
+    if let Some(step) = failed {
+        pr_warn!("card power-down incomplete: {}, the device is gone\n", step);
+    }
 }
 
 /// The version of the scrambler function at `addr` (register 0x09 as `(raw & 0x3E) >> 1`), if it
@@ -229,12 +238,18 @@ pub(crate) fn load_seed(board: &Board, addr: u8) -> Result {
 }
 
 /// `DTV_UnInit` and `bBCardUninit`: closes the scrambler.
+/// Every write is attempted whatever happens to the ones before.
 pub(crate) fn shutdown_control_chip(board: &Board, addr: u8) {
     let mut bus = board.bus();
-    let _ = bus.write_reg(addr, CTL_SHUTDOWN, &[0]);
-    let _ = bus.write_reg(addr, 0x04, &[0]);
-    let _ = bus.write_reg(addr, 0x00, &[0]);
+    let results = [
+        bus.write_reg(addr, CTL_SHUTDOWN, &[0]),
+        bus.write_reg(addr, 0x04, &[0]),
+        bus.write_reg(addr, 0x00, &[0]),
+    ];
     drop(bus);
+    if let Some(e) = results.into_iter().find_map(Result::err) {
+        pr_warn!("scrambler shutdown incomplete: {:?}\n", e);
+    }
     sleep_ms(50);
 }
 

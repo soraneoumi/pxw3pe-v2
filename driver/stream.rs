@@ -14,16 +14,26 @@
 //! the interrupt thread was measured to run up to 17 ms after its interrupt, behind kernel work
 //! that is not preempted (display connector polling, for one); 58 KB transfers lose packets
 //! then. A port too slow to fill even the shortest transfer within [`TARGET_US`] has its packets
-//! delivered while the transfer fills, by the stream's periodic poll (`platform::Poll`). The
-//! bridge reports lost input with an interrupt of its own, which is counted and logged.
-//! Packets whose sync byte carries no tuner's tag are dropped, and logged in episodes
-//! (`ts::UntaggedEpisodes`), since nothing else would show where they went.
+//! delivered while the transfer fills, by the stream's periodic poll (`platform::Poll`).
+//!
+//! Every loss is logged by the poll, in episodes (`episodes::Source`), so that a persistent fault
+//! does not flood the log: input overflows, which the bridge reports with an interrupt of its own;
+//! failed transfers, lost packet sync and refused starts, which restart or stop the port; lengths
+//! of a filling transfer that the hardware cannot have produced; packets whose sync byte carries
+//! no tuner's tag, which are dropped since no tuner can be told from them; and breaks in the
+//! continuity of the packets delivered to each tuner (`ts::check_continuity`), which show what the
+//! demodulator could not correct as well as what was lost on the way.
 
 use crate::{
     dvb::Feed,
     hw::Board,
+    log::{self, Level},
     platform::{self, IrqLock, LatencyLimit, mb},
-    proto::ts::{self, Descrambler, Port, Routing, TRANSFER, TUNERS},
+    proto::{
+        episodes::{Report, Source},
+        tally::{BadFills, BadTransfers, Breaks, BusyStarts, LostSync, Overflows, Untagged},
+        ts::{self, Checked, Descrambler, Port, Routing, TRANSFER, TUNERS},
+    },
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::{
@@ -265,20 +275,6 @@ pub(crate) fn shutdown(board: &Board) -> Result<(), StopError> {
     result
 }
 
-/// Counts an event that forces a port restart and warns when the count reaches a power of two,
-/// so that a persistent fault does not flood the log.
-fn count_fault(port: Port, counter: &mut u32, what: &str) {
-    *counter = counter.wrapping_add(1);
-    if counter.is_power_of_two() {
-        pr_warn!(
-            "port {:?}: {} ({} so far), restarting the port\n",
-            port,
-            what,
-            counter
-        );
-    }
-}
-
 /// Mutable state of one port, guarded by its mutex.
 struct PortState {
     /// DMA running.
@@ -298,13 +294,6 @@ struct PortState {
     /// When the port's DMA was last stopped (`board.now_us()`), until the next start has waited
     /// out the settle time.
     stopped_at_us: Option<u64>,
-    /// Transfers that completed with a bad status or length and caused a restart.
-    bad_transfers: u32,
-    /// Transfers in which fewer than half of the packets carry a known tag, which caused a
-    /// restart: the data is not packet aligned.
-    lost_sync: u32,
-    /// Starts refused because a channel of the port was still running.
-    busy_starts: u32,
     /// Length of the transfer each channel is armed with, in bytes; a completion with any other
     /// length is a failed transfer.
     armed_length: [usize; 2],
@@ -322,10 +311,35 @@ struct PortState {
     filling_since_us: u64,
     /// Held while the port's DMA runs ([`IDLE_EXIT_LATENCY_US`]).
     latency: LatencyLimit,
-    /// Untagged packets of in-sync transfers since the poll last took them, and the episodes
-    /// the poll makes of them for the log.
-    untagged: Option<ts::Untagged>,
-    untagged_episodes: ts::UntaggedEpisodes,
+    /// The faults of the port, which the poll logs. `bad_transfers`: transfers that completed with
+    /// a bad status or length and caused a restart. `lost_sync`: transfers in which fewer than half
+    /// of the packets carry a known tag, which caused a restart: the data is not packet aligned.
+    /// `busy_starts`: starts refused because a channel of the port was still running.
+    /// `bad_fills`: TRANS_STATE values of a filling transfer the hardware cannot produce.
+    /// `untagged`: untagged packets of in-sync transfers.
+    bad_transfers: Source<BadTransfers>,
+    lost_sync: Source<LostSync>,
+    busy_starts: Source<BusyStarts>,
+    bad_fills: Source<BadFills>,
+    untagged: Source<Untagged>,
+    /// Per tuner of the port: the continuity state of its PIDs (`ts::check_continuity`), `ts::PIDS`
+    /// bytes, empty for the tuners not wired to this port; whether its packets were checked in the
+    /// last dispatch; and the breaks found. A tuner's state is cleared when delivery to it begins,
+    /// so that the gap while it was muted or had no sink is not taken for a break. A restart of the
+    /// port does not clear it: what the restart lost is a break that the reader sees too.
+    continuity: [KVec<u8>; TUNERS],
+    checked: [bool; TUNERS],
+    breaks: [Source<Breaks>; TUNERS],
+}
+
+/// What the poll found to log about one port.
+struct PortReports {
+    bad_transfers: Option<Report<BadTransfers>>,
+    lost_sync: Option<Report<LostSync>>,
+    busy_starts: Option<Report<BusyStarts>>,
+    bad_fills: Option<Report<BadFills>>,
+    untagged: Option<Report<Untagged>>,
+    breaks: [Option<Report<Breaks>>; TUNERS],
 }
 
 impl PortState {
@@ -340,6 +354,13 @@ impl PortState {
                 Ok(KVec::new())
             }
         };
+        let continuity = |tuner| -> Result<KVec<u8>> {
+            let mut state = KVec::new();
+            if routing.port(tuner) == port {
+                state.resize(ts::PIDS, 0, GFP_KERNEL)?;
+            }
+            Ok(state)
+        };
         Ok(PortState {
             running: false,
             halted: false,
@@ -348,9 +369,6 @@ impl PortState {
             out: [buffer(0)?, buffer(1)?, buffer(2)?, buffer(3)?],
             next: 0,
             stopped_at_us: None,
-            bad_transfers: 0,
-            lost_sync: 0,
-            busy_starts: 0,
             armed_length: [MIN_TRANSFER; 2],
             next_length: MIN_TRANSFER,
             last_served_us: 0,
@@ -358,8 +376,19 @@ impl PortState {
             delivered_tagged: 0,
             filling_since_us: 0,
             latency: LatencyLimit::new()?,
-            untagged: None,
-            untagged_episodes: ts::UntaggedEpisodes::new(),
+            bad_transfers: Source::new(),
+            lost_sync: Source::new(),
+            busy_starts: Source::new(),
+            bad_fills: Source::new(),
+            untagged: Source::new(),
+            continuity: [
+                continuity(0)?,
+                continuity(1)?,
+                continuity(2)?,
+                continuity(3)?,
+            ],
+            checked: [false; TUNERS],
+            breaks: [const { Source::new() }; TUNERS],
         })
     }
 
@@ -413,10 +442,11 @@ pub(crate) struct Stream {
     /// first).
     core_changing: [AtomicBool; TUNERS],
     core_changed_us: [AtomicU64; TUNERS],
-    /// Input overflows ([`IRQ_OVERFLOW`]) counted by the hard handler, and the count the poll
-    /// last looked at for its log message.
+    /// Input overflows ([`IRQ_OVERFLOW`]) counted by the hard handler since the poll last took
+    /// them, and their episodes, which only the poll uses.
     overflows: AtomicU32,
-    overflows_seen: AtomicU32,
+    #[pin]
+    overflow_log: Mutex<Source<Overflows>>,
 }
 
 /// The DMA buffers, shareable with the interrupt thread.
@@ -463,7 +493,7 @@ impl Stream {
                 core_changing: [const { AtomicBool::new(false) }; TUNERS],
                 core_changed_us: [const { AtomicU64::new(u64::MAX) }; TUNERS],
                 overflows: AtomicU32::new(0),
-                overflows_seen: AtomicU32::new(0),
+                overflow_log <- new_mutex!(Source::new()),
             }),
             GFP_KERNEL,
         )
@@ -575,16 +605,8 @@ impl Stream {
             Ok(()) => Ok(()),
             Err(StopError::Gone) => Err(ENODEV),
             Err(StopError::Timeout) => {
-                // `recover` retries every status poll, so only powers of two are logged.
-                st.busy_starts = st.busy_starts.wrapping_add(1);
-                if st.busy_starts.is_power_of_two() {
-                    dev_err!(
-                        self.dev,
-                        "port {:?}: DMA still running, not starting ({} so far)\n",
-                        port,
-                        st.busy_starts
-                    );
-                }
+                // `recover` retries every status poll; the poll logs the episodes.
+                st.busy_starts.note(BusyStarts { count: 1 });
                 Err(EIO)
             }
         }
@@ -743,7 +765,14 @@ impl Stream {
                 continue;
             }
             let length = (self.read(regs.channels[ch].state)? & TRANSFERRED_MASK) as usize;
-            if done_field(snapshot, ch) != COMPLETED || length != st.armed_length[ch] {
+            let code = done_field(snapshot, ch);
+            if code != COMPLETED || length != st.armed_length[ch] {
+                st.bad_transfers.note(BadTransfers {
+                    count: 1,
+                    code: code as u8,
+                    length: length as u32,
+                    armed: st.armed_length[ch] as u32,
+                });
                 failed = true;
                 continue;
             }
@@ -789,11 +818,8 @@ impl Stream {
             }
             st.next = ch ^ 1;
         }
-        if failed {
-            count_fault(port, &mut st.bad_transfers, "DMA transfer failed");
-        }
         if desynced {
-            count_fault(port, &mut st.lost_sync, "lost packet sync");
+            st.lost_sync.note(LostSync { count: 1 });
         }
         if failed || desynced {
             self.restart(port, st)?;
@@ -837,6 +863,9 @@ impl Stream {
     /// of tagged packets, or `None` if the transfer is not packet aligned, when nothing is
     /// delivered.
     ///
+    /// The continuity of the packets is checked for the tuners they are delivered to, and only
+    /// then, so that what is logged is what the tuner's reader in user space sees.
+    ///
     /// There is no packet filter. Null packets never arrive: the demodulator or the bridge drops
     /// them before the DMA. Packets flagged with a transport error are delivered, because dropping
     /// them would hide the errors from user space: the DVB demux flags them, skips their continuity
@@ -854,6 +883,9 @@ impl Stream {
             out,
             sinks,
             untagged,
+            continuity,
+            checked,
+            breaks,
             ..
         } = st;
         let transfer = &mut scratch[..length];
@@ -863,6 +895,14 @@ impl Stream {
         }
         let deliver: [bool; TUNERS] =
             core::array::from_fn(|t| sinks[t].is_some() && !self.muted[t].load(Ordering::Relaxed));
+        for ((state, was_checked), &now_checked) in
+            continuity.iter_mut().zip(checked.iter_mut()).zip(&deliver)
+        {
+            if now_checked && !*was_checked {
+                state.fill(0);
+            }
+            *was_checked = now_checked;
+        }
         // The marks are read before the time: a change that ends in between then shows as one
         // that ended just before, not as one that ended in the future.
         let changing: [bool; TUNERS] =
@@ -883,13 +923,11 @@ impl Stream {
                 Err(_) => continue,
             };
             let Some(tuner) = self.routing.tuner(port, packet[0]) else {
-                let found = untagged.get_or_insert(ts::Untagged {
-                    packets: 0,
+                untagged.note(Untagged {
+                    packets: 1,
                     byte: packet[0],
-                    after_tune,
+                    after_tune: u64::from(after_tune),
                 });
-                found.packets += 1;
-                found.after_tune |= after_tune;
                 continue;
             };
             if !deliver[tuner] {
@@ -897,6 +935,15 @@ impl Stream {
             }
             packet[0] = 0x47;
             self.descrambler.packet(packet);
+            // After descrambling: the adaptation field lies in the scrambled part. Only the
+            // tuners of another port have no state, and none of their packets arrive here.
+            if let Ok(state) = <&mut [u8; ts::PIDS]>::try_from(&mut continuity[tuner][..]) {
+                match ts::check_continuity(state, packet) {
+                    Checked::Fine => {}
+                    Checked::Break => breaks[tuner].note(Breaks::continuity(ts::pid(packet))),
+                    Checked::TransportError => breaks[tuner].note(Breaks::transport_error()),
+                }
+            }
             // The tuner's buffer has room for a whole transfer, so this never allocates.
             let _ = out[tuner].extend_from_slice(packet, GFP_ATOMIC);
         }
@@ -980,6 +1027,11 @@ impl Stream {
         let filled = (self.read(regs.channels[ch].state)? & TRANSFERRED_MASK) as usize;
         if filled > st.armed_length[ch] || filled % ts::PACKET != 0 {
             // Not what the hardware does; the completion judges the transfer.
+            st.bad_fills.note(BadFills {
+                count: 1,
+                filled: filled as u32,
+                armed: st.armed_length[ch] as u32,
+            });
             return Err(EIO);
         }
         if filled <= st.delivered {
@@ -999,96 +1051,75 @@ impl Stream {
                 st.delivered_tagged += tagged;
             }
             None => {
-                count_fault(port, &mut st.lost_sync, "lost packet sync");
+                st.lost_sync.note(LostSync { count: 1 });
                 self.restart(port, st)?;
             }
         }
         Ok(())
     }
 
-    /// Takes the untagged packets of `port` that `dispatch` counted since the last call into
-    /// their episodes, and returns what `ts::UntaggedEpisodes` has to report. The poll serves
+    /// Looks at every fault source of `port` at `now` and returns what to log. The poll serves
     /// the port after this like after every other holder of the lock (see `service`).
-    fn take_untagged(&self, port: Port) -> Option<ts::UntaggedReport> {
-        let mut st = self.state(port).lock();
-        let found = st.untagged.take();
-        st.untagged_episodes.observe(self.board.now_us(), found)
-    }
-
-    /// Logs a report of `take_untagged`. Times are only as fine as the poll and the transfers,
-    /// which deliver up to [`TARGET_US`] after arrival.
-    fn log_untagged(&self, port: Port, report: ts::UntaggedReport) {
-        let after_tune = |e: &ts::Episode| {
-            if e.after_tune {
-                ", some shortly after a core of the port was woken, tuned or put to sleep"
-            } else {
-                ""
-            }
-        };
-        let now = self.board.now_us();
-        let ago_s = |at: u64| now.saturating_sub(at) / 1_000_000;
-        match report {
-            ts::UntaggedReport::Ongoing(e) => dev_warn!(
-                self.dev,
-                "port {:?}: {} packets without a tuner tag dropped in {} s and still arriving (first byte {:#04x}){}\n",
-                port,
-                e.packets,
-                (e.last_us - e.start_us) / 1_000_000,
-                e.byte,
-                after_tune(&e)
-            ),
-            ts::UntaggedReport::Ended(e, g) if g.episodes == 0 => dev_warn!(
-                self.dev,
-                "port {:?}: {} packets without a tuner tag dropped over {} ms (first byte {:#04x}){}\n",
-                port,
-                e.packets,
-                (e.last_us - e.start_us) / 1000,
-                e.byte,
-                after_tune(&e)
-            ),
-            ts::UntaggedReport::Ended(e, g) => dev_warn!(
-                self.dev,
-                "port {:?}: {} packets without a tuner tag dropped over {} ms (first byte {:#04x}){}; not logged before it: episodes {}, packets {}, after a core change {}, ended {} to {} s ago\n",
-                port,
-                e.packets,
-                (e.last_us - e.start_us) / 1000,
-                e.byte,
-                after_tune(&e),
-                g.episodes,
-                g.packets,
-                g.after_tune,
-                ago_s(g.first_us),
-                ago_s(g.last_us)
-            ),
-            ts::UntaggedReport::Gathered(g) => dev_warn!(
-                self.dev,
-                "port {:?}: packets without a tuner tag dropped and not logged yet: episodes {}, packets {}, after a core change {}, ended {} to {} s ago\n",
-                port,
-                g.episodes,
-                g.packets,
-                g.after_tune,
-                ago_s(g.first_us),
-                ago_s(g.last_us)
-            ),
+    fn take_reports(&self, port: Port, now: u64) -> PortReports {
+        let mut guard = self.state(port).lock();
+        let st = &mut *guard;
+        PortReports {
+            bad_transfers: st.bad_transfers.look(now),
+            lost_sync: st.lost_sync.look(now),
+            busy_starts: st.busy_starts.look(now),
+            bad_fills: st.bad_fills.look(now),
+            untagged: st.untagged.look(now),
+            breaks: st.breaks.each_mut().map(|b| b.look(now)),
         }
     }
 
-    /// Logs the input overflows counted since the last call, when their total reaches a power of
-    /// two, so that a persistent cause does not flood the log.
-    fn report_overflows(&self) {
-        let total = self.overflows.load(Ordering::Relaxed);
-        let seen = self.overflows_seen.swap(total, Ordering::Relaxed);
-        if total != seen
-            && seen
-                .wrapping_add(1)
-                .checked_next_power_of_two()
-                .is_some_and(|p| p <= total)
-        {
-            dev_warn!(
-                self.dev,
-                "TS input overflowed, packets were lost ({} times so far)\n",
-                total
-            );
+    /// Logs what `take_reports` returned at `now`. Times are only as fine as the poll and the
+    /// transfers, which deliver up to [`TARGET_US`] after arrival. Untagged packets that all came
+    /// shortly after a core change are a notice: a restarting core sends one, and it carried no
+    /// tuner's data.
+    fn log_reports(&self, port: Port, reports: &PortReports, now: u64) {
+        if let Some(r) = &reports.bad_transfers {
+            dev_warn!(self.dev, "port {:?}: {}\n", port, r.line(now));
+        }
+        if let Some(r) = &reports.lost_sync {
+            dev_warn!(self.dev, "port {:?}: {}\n", port, r.line(now));
+        }
+        if let Some(r) = &reports.busy_starts {
+            dev_warn!(self.dev, "port {:?}: {}\n", port, r.line(now));
+        }
+        if let Some(r) = &reports.bad_fills {
+            dev_warn!(self.dev, "port {:?}: {}\n", port, r.line(now));
+        }
+        if let Some(r) = &reports.untagged {
+            if r.any(Untagged::stray) {
+                dev_warn!(self.dev, "port {:?}: {}\n", port, r.line(now));
+            } else if log::enabled(Level::Notice) {
+                dev_notice!(self.dev, "port {:?}: {}\n", port, r.line(now));
+            }
+        }
+        for (tuner, report) in reports.breaks.iter().enumerate() {
+            if let Some(r) = report {
+                dev_warn!(self.dev, "tuner {}: {}\n", tuner, r.line(now));
+            }
+        }
+    }
+
+    /// Takes the input overflows the hard handler counted since the last call into their
+    /// episodes, and logs what they report.
+    fn log_overflows(&self) {
+        let count = self.overflows.swap(0, Ordering::Relaxed);
+        let now = self.board.now_us();
+        let report = {
+            let mut log = self.overflow_log.lock();
+            if count != 0 {
+                log.note(Overflows {
+                    count: u64::from(count),
+                });
+            }
+            log.look(now)
+        };
+        if let Some(r) = report {
+            dev_warn!(self.dev, "{}\n", r.line(now));
         }
     }
 }
@@ -1099,16 +1130,15 @@ impl platform::Poll for Stream {
             // Only fails once the device is gone, or on a TRANS_STATE that the completion of the
             // transfer judges anyway.
             let _ = self.deliver_filling(port);
-            let untagged = self.take_untagged(port);
+            let now = self.board.now_us();
+            let reports = self.take_reports(port, now);
             // Completions that arrived while the port was locked by either are served now, as in
             // `start`.
             let _ = self.service(port);
             // Logged with the port unlocked and served: a message can take milliseconds on a
             // serial console.
-            if let Some(report) = untagged {
-                self.log_untagged(port, report);
-            }
+            self.log_reports(port, &reports, now);
         }
-        self.report_overflows();
+        self.log_overflows();
     }
 }

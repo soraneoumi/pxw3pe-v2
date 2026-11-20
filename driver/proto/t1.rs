@@ -75,7 +75,7 @@ pub(crate) trait Transport {
 }
 
 /// Failure of a T=1 exchange.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error<E> {
     /// The transport failed; the session state is unknown and the card must be reset.
     Io(E),

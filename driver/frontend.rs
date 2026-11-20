@@ -7,17 +7,23 @@ use crate::{
     dvb::{self, Feed, Signal},
     hw::{Board, sleep_ms},
     lnb::Lnb,
+    log::{self, Level},
     proto::{
+        episodes::{Report, Source},
         i2c,
         isdb::{self, Hw},
         nmi::{self, Nmi},
+        tally::{Failures, Reception},
         tc90522,
         tda2014x::Lna,
         ts::Routing,
     },
     stream::Stream,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use kernel::{
     new_mutex,
     prelude::*,
@@ -118,6 +124,13 @@ fn error_code(e: isdb::Error<i2c::Error>) -> Error {
     }
 }
 
+/// Logs that `what` failed on `tuner` with `e`, which the error code returned alone would not
+/// tell, and returns that code.
+fn failed(tuner: usize, what: fmt::Arguments<'_>, e: isdb::Error<i2c::Error>) -> Error {
+    pr_warn!("tuner {}: {} failed: {:?}\n", tuner, what, e);
+    error_code(e)
+}
+
 /// Why a tuner could not be initialised.
 pub(crate) struct InitError {
     /// The tuner (0..=3) whose core or tuner chip failed.
@@ -165,6 +178,9 @@ struct SatState {
     /// The TSID each satellite tuner was last tuned to, `None` for any TS; the status reports lock
     /// only while the transponder carries it (`isdb::status_s`).
     tsid: [Option<u16>; 2],
+    /// Per satellite tuner: a status read since the last tune found the TSID missing from the
+    /// transponder, which is logged once per tune.
+    tsid_missing_logged: [bool; 2],
 }
 
 /// What a tune leaves behind for the stream: how long the demodulator must have reported lock
@@ -220,6 +236,7 @@ impl Core {
                     lna: None,
                     open: [false; 2],
                     tsid: [None; 2],
+                    tsid_missing_logged: [false; 2],
                 }),
                 ter0 <- new_mutex!(None),
                 ter1 <- new_mutex!(None),
@@ -281,7 +298,8 @@ impl Core {
                 isdb::wake_t(&mut hw, nmi, addr)
             }
         };
-        result.map_err(error_code)
+        let what = if asleep { "stopping" } else { "waking" };
+        result.map_err(|e| failed(tuner, format_args!("{}", what), e))
     }
 
     /// Tunes `tuner`; `frequency` and `stream_id` are those of the DVB property cache.
@@ -292,13 +310,20 @@ impl Core {
             let tsid = requested_tsid(stream_id);
             let mut state = self.sat.lock();
             state.tsid[tuner] = tsid;
+            state.tsid_missing_logged[tuner] = false;
             let lna = state.lna.unwrap_or(Lna::Least);
             isdb::tune_s(&mut self.hw(), addr, frequency, tsid.unwrap_or(ANY_TS), lna)
-                .map_err(error_code)?;
+                .map_err(|e| failed(tuner, format_args!("tuning to {} kHz", frequency), e))?;
             // The comparison switches this tuner's LNA gain twice, and each switch costs the
             // other tuner its carrier; it waits for a session that has the input to itself.
             if state.lna.is_none() && !state.open[tuner ^ 1] {
-                let (chosen, switched) = self.choose_lna(tuner, addr).map_err(error_code)?;
+                let (chosen, switched) = self.choose_lna(tuner, addr).map_err(|e| {
+                    failed(
+                        tuner,
+                        format_args!("comparing the LNA settings at {} kHz", frequency),
+                        e,
+                    )
+                })?;
                 state.lna = chosen;
                 if switched {
                     settle_us = LOCK_SETTLE_AFTER_GAIN_SWITCH_US;
@@ -307,7 +332,8 @@ impl Core {
         } else {
             let mut state = self.terrestrial(tuner).lock();
             let nmi = state.as_mut().ok_or(ENODEV)?;
-            isdb::tune_t(&mut self.hw(), nmi, addr, frequency).map_err(error_code)?;
+            isdb::tune_t(&mut self.hw(), nmi, addr, frequency)
+                .map_err(|e| failed(tuner, format_args!("tuning to {} Hz", frequency), e))?;
         }
         Ok(Tuned { settle_us })
     }
@@ -335,6 +361,13 @@ impl Core {
         let chosen = match (least, full) {
             (None, None) => {
                 isdb::set_lna_s(&mut hw, addr, Lna::Least)?;
+                if log::enabled(Level::Notice) {
+                    pr_notice!(
+                        "satellite tuner {}: no lock with either LNA setting, the comparison \
+                         waits for the next tune\n",
+                        tuner
+                    );
+                }
                 return Ok((None, true));
             }
             (None, Some(_)) => Lna::Full,
@@ -347,13 +380,15 @@ impl Core {
         if switched {
             isdb::set_lna_s(&mut hw, addr, Lna::Least)?;
         }
-        pr_info!(
-            "satellite tuner {}: C/N with LNA Least {:?} mdB, with Full {:?} mdB; using {:?}\n",
-            tuner,
-            least,
-            full,
-            chosen
-        );
+        if log::enabled(Level::Info) {
+            pr_info!(
+                "satellite tuner {}: C/N with LNA Least {:?} mdB, with Full {:?} mdB; using {:?}\n",
+                tuner,
+                least,
+                full,
+                chosen
+            );
+        }
         Ok((Some(chosen), switched))
     }
 
@@ -372,19 +407,55 @@ impl Core {
         }
     }
 
-    fn status(&self, tuner: usize) -> Result<isdb::Status> {
+    fn status(&self, tuner: usize) -> Result<isdb::Status, isdb::Error<i2c::Error>> {
         let addr = self.routing.demod_addr(tuner);
         if tuner < 2 {
-            let state = self.sat.lock();
-            isdb::status_s(&mut self.hw(), addr, state.tsid[tuner]).map_err(error_code)
+            let mut state = self.sat.lock();
+            let tsid = state.tsid[tuner];
+            let status = isdb::status_s(&mut self.hw(), addr, tsid)?;
+            if let Some(tsid) = tsid.filter(|_| status.tsid_missing) {
+                if !state.tsid_missing_logged[tuner] {
+                    state.tsid_missing_logged[tuner] = true;
+                    if log::enabled(Level::Notice) {
+                        pr_notice!(
+                            "satellite tuner {}: the transponder does not carry TSID {:#06x}, \
+                             reporting no lock\n",
+                            tuner,
+                            tsid
+                        );
+                    }
+                }
+            }
+            Ok(status)
         } else {
             let _core = self.terrestrial(tuner).lock();
-            isdb::status_t(&mut self.hw(), addr).map_err(error_code)
+            isdb::status_t(&mut self.hw(), addr)
         }
     }
 }
 
+/// How long after delivery of a tuner's packets began the demodulator's error statistics are
+/// logged, in microseconds. A measurement that began before the demodulator settled still holds
+/// the errors of the acquisition, and the longest measurement takes about 2 s (`tc90522::errors_t`,
+/// `tc90522::errors_s`).
+const STATS_SETTLE_US: u64 = 5_000_000;
+
+/// What the status polls of a tuner log, guarded by `Tuner::log`. The frontend thread and user
+/// space read the signal concurrently. Nothing else is locked, and the bus is not used, under that
+/// mutex.
+struct SignalLog {
+    /// What the polls found wrong with the reception while the tuner's packets were delivered.
+    reception: Source<Reception>,
+    /// Status reads that failed.
+    status_failures: Source<Failures<isdb::Error<i2c::Error>>>,
+    /// `Board::now_us` of when the stream of the tuner was last unmuted, 0 while it is muted.
+    delivering_since_us: u64,
+    /// The frequency of the last tune, for the log, in the unit of the DVB property cache.
+    frequency: u32,
+}
+
 /// One tuner (0, 1: ISDB-S; 2, 3: ISDB-T) as a DVB frontend.
+#[pin_data]
 pub(crate) struct Tuner {
     index: usize,
     core: Arc<Core>,
@@ -397,25 +468,117 @@ pub(crate) struct Tuner {
     locked_since_us: AtomicU64,
     /// Settle time the last tune asked for (`Tuned::settle_us`).
     settle_us: AtomicU64,
+    #[pin]
+    log: Mutex<SignalLog>,
 }
 
 impl Tuner {
     /// Creates tuner `index` (0..=3).
     pub(crate) fn new(index: usize, core: Arc<Core>) -> Result<Arc<Self>> {
-        Ok(Arc::new(
-            Tuner {
+        Arc::pin_init(
+            pin_init!(Tuner {
                 index,
                 core,
                 tuned: AtomicBool::new(false),
                 locked_since_us: AtomicU64::new(0),
                 settle_us: AtomicU64::new(LOCK_SETTLE_US),
-            },
+                log <- new_mutex!(SignalLog {
+                    reception: Source::new(),
+                    status_failures: Source::new(),
+                    delivering_since_us: 0,
+                    frequency: 0,
+                }),
+            }),
             GFP_KERNEL,
-        )?)
+        )
     }
 
     fn satellite(&self) -> bool {
         self.index < 2
+    }
+
+    /// Mutes the stream of the tuner; `log` is the locked log state.
+    fn mute(&self, log: &mut SignalLog) {
+        self.core.stream.set_muted(self.index, true);
+        log.delivering_since_us = 0;
+    }
+
+    /// Ends the episodes of the tuner's log, for a retune or a close, and logs what they report.
+    fn close_log(&self) {
+        // The time is read under the mutex: the episodes take times that never go back, whatever
+        // the order in which callers arrive.
+        let (now, frequency, reception, failures) = {
+            let mut log = self.log.lock();
+            let now = self.core.board.now_us();
+            (
+                now,
+                log.frequency,
+                log.reception.close(now),
+                log.status_failures.close(now),
+            )
+        };
+        self.log_reports(frequency, reception.as_ref(), failures.as_ref(), now);
+    }
+
+    /// Logs the reports of the tuner's log sources at `now`; `frequency` is the tuned one. A
+    /// reception report in which nothing was lost (`Reception::lost`) is a notice.
+    fn log_reports(
+        &self,
+        frequency: u32,
+        reception: Option<&Report<Reception>>,
+        failures: Option<&Report<Failures<isdb::Error<i2c::Error>>>>,
+        now: u64,
+    ) {
+        if let Some(r) = reception {
+            let unit = if self.satellite() { "kHz" } else { "Hz" };
+            if r.any(Reception::lost) {
+                pr_warn!(
+                    "tuner {} ({} {}): demodulator: {}\n",
+                    self.index,
+                    frequency,
+                    unit,
+                    r.line(now)
+                );
+            } else if log::enabled(Level::Notice) {
+                pr_notice!(
+                    "tuner {} ({} {}): demodulator: {}\n",
+                    self.index,
+                    frequency,
+                    unit,
+                    r.line(now)
+                );
+            }
+        }
+        if let Some(r) = failures {
+            pr_warn!("tuner {}: status read {}\n", self.index, r.line(now));
+        }
+    }
+
+    /// What one status poll of a delivering tuner found wrong at `now`, if anything.
+    /// `delivering_since_us` is when delivery began.
+    fn finding(
+        &self,
+        status: &isdb::Status,
+        delivering_since_us: u64,
+        now: u64,
+    ) -> Option<Reception> {
+        let unlocked = u32::from(status.fe_status & tc90522::FE_HAS_LOCK == 0);
+        let mut layers = [tc90522::LayerErrors::default(); 3];
+        if now >= delivering_since_us + STATS_SETTLE_US {
+            if let Some(errors) = status.errors {
+                for (layer, e) in layers.iter_mut().zip(errors) {
+                    if e.errors > 0 {
+                        *layer = e;
+                    }
+                }
+            }
+        }
+        (unlocked > 0 || layers.iter().any(|l| l.errors > 0)).then_some(Reception {
+            satellite: self.satellite(),
+            unlocked,
+            layers,
+            cnr_min_mdb: status.cnr_mdb,
+        })
     }
 
     /// Adapter description; the frequency limits are those of the channel tables, as revealed.
@@ -455,7 +618,7 @@ impl dvb::Frontend for Tuner {
         // A restarted core reacquires the channel it was tuned to, and what it sends meanwhile
         // has packets missing: it is not delivered before the demodulator has settled, as after
         // a tune. Without a tune since the load nothing is delivered before the first one.
-        self.core.stream.set_muted(self.index, true);
+        self.mute(&mut self.log.lock());
         self.locked_since_us.store(0, Ordering::Relaxed);
         if self.satellite() {
             self.core.open_satellite(self.index);
@@ -466,6 +629,7 @@ impl dvb::Frontend for Tuner {
     // Closing stops the core, ends the LNB request and the session's LNA choice. The request is
     // withdrawn even if stopping the core failed.
     fn sleep(&self) -> Result {
+        self.close_log();
         self.core.stream.begin_core_change(self.index);
         let stopped = self.core.set_asleep(self.index, true);
         self.core.stream.end_core_change(self.index);
@@ -478,11 +642,17 @@ impl dvb::Frontend for Tuner {
     }
 
     fn tune(&self, frequency: u32, stream_id: u32) -> Result {
+        // What the polls found on the old channel is logged with its frequency.
+        self.close_log();
         self.tuned.store(false, Ordering::Relaxed);
         // Nothing the demodulator emits before it has settled on the new signal is delivered;
         // `read_signal` lifts this. A tune that fails leaves the stream muted: there is no
         // signal to deliver.
-        self.core.stream.set_muted(self.index, true);
+        {
+            let mut log = self.log.lock();
+            self.mute(&mut log);
+            log.frequency = frequency;
+        }
         self.locked_since_us.store(0, Ordering::Relaxed);
         self.core.stream.begin_core_change(self.index);
         let result = self.core.tune(self.index, frequency, stream_id);
@@ -498,20 +668,46 @@ impl dvb::Frontend for Tuner {
         if !self.tuned.load(Ordering::Relaxed) {
             return Ok(Signal::default());
         }
-        let status = self.core.status(self.index)?;
-        if status.fe_status & tc90522::FE_HAS_LOCK == 0 {
-            // The settle time runs from the start of an unbroken lock.
-            self.locked_since_us.store(0, Ordering::Relaxed);
-        } else {
+        // The bus is not held under the log's mutex.
+        let result = self.core.status(self.index);
+        let (now, frequency, reception, failures) = {
+            let mut log = self.log.lock();
+            // Under the mutex, as in `close_log`.
             let now = self.core.board.now_us();
-            match self.locked_since_us.load(Ordering::Relaxed) {
-                0 => self.locked_since_us.store(now, Ordering::Relaxed),
-                since if now >= since + self.settle_us.load(Ordering::Relaxed) => {
-                    self.core.stream.set_muted(self.index, false);
+            match &result {
+                Err(e) => log.status_failures.note(Failures::one(*e)),
+                Ok(status) => {
+                    if status.fe_status & tc90522::FE_HAS_LOCK == 0 {
+                        // The settle time runs from the start of an unbroken lock.
+                        self.locked_since_us.store(0, Ordering::Relaxed);
+                    } else {
+                        match self.locked_since_us.load(Ordering::Relaxed) {
+                            0 => self.locked_since_us.store(now, Ordering::Relaxed),
+                            since if now >= since + self.settle_us.load(Ordering::Relaxed) => {
+                                self.core.stream.set_muted(self.index, false);
+                                if log.delivering_since_us == 0 {
+                                    log.delivering_since_us = now;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if log.delivering_since_us != 0 {
+                        if let Some(found) = self.finding(status, log.delivering_since_us, now) {
+                            log.reception.note(found);
+                        }
+                    }
                 }
-                _ => {}
             }
-        }
+            (
+                now,
+                log.frequency,
+                log.reception.look(now),
+                log.status_failures.look(now),
+            )
+        };
+        self.log_reports(frequency, reception.as_ref(), failures.as_ref(), now);
+        let status = result.map_err(error_code)?;
         let mut signal = Signal {
             status: status.fe_status,
             ..Signal::default()

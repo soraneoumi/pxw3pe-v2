@@ -32,6 +32,8 @@ pub(crate) trait Regs {
     fn sleep_us(&self, us: u32);
     /// Monotonic time in microseconds.
     fn now_us(&self) -> u64;
+    /// A transaction found residue of an earlier one in the FIFOs and pulsed the reset.
+    fn residue_reset(&self);
 }
 
 impl<R: Regs + ?Sized> Regs for &R {
@@ -52,6 +54,9 @@ impl<R: Regs + ?Sized> Regs for &R {
     }
     fn now_us(&self) -> u64 {
         (**self).now_us()
+    }
+    fn residue_reset(&self) {
+        (**self).residue_reset()
     }
 }
 
@@ -220,7 +225,8 @@ impl<R: Regs> Engine<R> {
         run(self).map_err(|e| self.recover(e))
     }
 
-    /// Pulses the reset when a previous transfer left residue that `idle` rejects.
+    /// Pulses the reset when a previous transfer left residue that `idle` rejects, and reports
+    /// that it did ([`Regs::residue_reset`]).
     ///
     /// A stuck FIFO that survives the reset means the engine itself is wedged. Starting anyway
     /// would mix the old bytes into the new transfer, so the transaction is refused.
@@ -229,6 +235,7 @@ impl<R: Regs> Engine<R> {
             return Ok(());
         }
         self.reset_pulse()?;
+        self.regs.residue_reset();
         if idle(self.fifo_status()?) {
             Ok(())
         } else {
@@ -504,6 +511,8 @@ mod tests {
         txns: Vec<Txn>,
         pending_dwords: usize,
         resets: usize,
+        /// Calls of `Regs::residue_reset`.
+        residue_resets: usize,
         reset_set_at: u64,
         quiet_until: u64,
         odd_tx_reads: usize,
@@ -799,6 +808,10 @@ mod tests {
             }
             s.now
         }
+
+        fn residue_reset(&self) {
+            self.st.borrow_mut().residue_resets += 1;
+        }
     }
 
     impl Sim {
@@ -823,6 +836,7 @@ mod tests {
                     txns: Vec::new(),
                     pending_dwords: 0,
                     resets: 0,
+                    residue_resets: 0,
                     reset_set_at: 0,
                     quiet_until: 0,
                     odd_tx_reads: 0,
@@ -871,6 +885,10 @@ mod tests {
 
         fn resets(&self) -> usize {
             self.st.borrow().resets
+        }
+
+        fn residue_resets(&self) -> usize {
+            self.st.borrow().residue_resets
         }
     }
 
@@ -1289,6 +1307,55 @@ mod tests {
         e.write(0x30, Some(2), &[1], true).unwrap();
         assert_eq!(sim.resets(), 2);
         assert_eq!(sim.st.borrow().txns.len(), 4);
+    }
+
+    /// Only the reset of residue found before a transaction is reported, whether or not the
+    /// FIFOs are clean afterwards; the reset after a failure is not.
+    #[test]
+    fn only_a_reset_of_residue_is_reported() {
+        let sim = Sim::new();
+        sim.engine()
+            .write(0x30, Some(2), &payload(8), true)
+            .unwrap();
+        sim.engine().read(0x30, Some(2), &mut [0; 8]).unwrap();
+        assert_eq!(sim.residue_resets(), 0);
+        sim.dirty(4, 0);
+        // A read does not reset on TX residue.
+        sim.engine().read(0x30, Some(2), &mut [0; 8]).unwrap();
+        assert_eq!(sim.residue_resets(), 0);
+        sim.engine().write(0x30, Some(2), &[1], true).unwrap();
+        assert_eq!(sim.residue_resets(), 1);
+        sim.dirty(0, 3);
+        sim.engine().read(0x30, Some(2), &mut [0; 8]).unwrap();
+        assert_eq!(sim.residue_resets(), 2);
+        assert_eq!(sim.resets(), 2);
+
+        // A reset that leaves the FIFO dirty is reported too.
+        let sim = Sim::new();
+        sim.dirty(0, 2);
+        sim.st.borrow_mut().reset_noop = true;
+        assert_eq!(
+            sim.engine().write(0x30, None, &[1], true),
+            Err(Error::Timeout)
+        );
+        assert_eq!(sim.residue_resets(), 1);
+
+        // A NACK resets the engine after the transaction, which is no residue.
+        let sim = Sim::new();
+        sim.st.borrow_mut().nack_step = Some(0);
+        assert_eq!(
+            sim.engine().write(0x30, Some(2), &[1], true),
+            Err(Error::Nack)
+        );
+        assert_eq!(sim.resets(), 1);
+        assert_eq!(sim.residue_resets(), 0);
+
+        // A device that is gone before the pulse has none to report.
+        let sim = Sim::new();
+        sim.dirty(4, 0);
+        sim.st.borrow_mut().fail_after = Some(2);
+        assert_eq!(sim.engine().write(0x30, None, &[1], true), Err(Error::Gone));
+        assert_eq!(sim.residue_resets(), 0);
     }
 
     #[test]

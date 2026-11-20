@@ -12,12 +12,15 @@
 
 use crate::proto::{
     atr,
-    t1::{self, Session},
+    episodes::Source,
+    t1::{self, Session, Transport},
+    tally::{Failures, Recoveries},
     uart::{self, Bus, Fault, Uart},
 };
 use crate::{
     chrdev::{self, pxw3pe_fatal_signal_pending, pxw3pe_mutex_lock_killable},
     hw::Board,
+    log::{self, Level},
 };
 use core::{
     ffi::{c_long, c_uint, c_ulong, c_void},
@@ -159,6 +162,33 @@ struct State {
     removal_unreported: bool,
     /// `Card::shutdown` has held the card in reset for good.
     shut_down: bool,
+    /// Failed resets and exchanges, and exchanges that needed the protocol's error recovery,
+    /// which the poll logs.
+    reset_failures: Source<Failures<Fault>>,
+    exchange_failures: Source<Failures<t1::Error<Fault>>>,
+    recoveries: Source<Recoveries>,
+}
+
+/// Whether `fault` is one of the reader or the card, for the log: an empty slot, a caller that
+/// was killed and a board that is going away are not.
+fn reader_fault(fault: Fault) -> bool {
+    !matches!(
+        fault,
+        Fault::NoCard | Fault::Interrupted | Fault::DeviceGone
+    )
+}
+
+/// The error recovery that one exchange needed, from the session's counters before and after
+/// it; `None` if it needed none. Waiting time extensions are normal operation.
+fn recoveries(before: &t1::Stats, after: &t1::Stats) -> Option<Recoveries> {
+    let moved = |b: u32, a: u32| u64::from(a.wrapping_sub(b));
+    let r = Recoveries {
+        edc_errors: moved(before.edc_errors, after.edc_errors),
+        other_errors: moved(before.other_errors, after.other_errors),
+        retransmissions: moved(before.retransmissions, after.retransmissions),
+        resynchs: moved(before.resynchs, after.resynchs),
+    };
+    (r != Recoveries::default()).then_some(r)
 }
 
 impl State {
@@ -189,6 +219,9 @@ impl State {
     fn end_removed_session(&mut self) {
         self.abandon_session();
         self.removal_unreported = true;
+        if log::enabled(Level::Notice) {
+            pr_notice!("card reader: card removed, session ended\n");
+        }
     }
 
     /// Whether the card of the open session has been pulled, by the rule of `uart::REMOVAL_US`;
@@ -262,6 +295,9 @@ impl Card {
                     totals: StatsArg::default(),
                     removal_unreported: false,
                     shut_down: false,
+                    reset_failures: Source::new(),
+                    exchange_failures: Source::new(),
+                    recoveries: Source::new(),
                 }),
                 gone,
             }),
@@ -327,6 +363,9 @@ impl Card {
             Ok(ok) => ok,
             Err(fault) => {
                 state.totals.failed_resets = state.totals.failed_resets.wrapping_add(1);
+                if reader_fault(fault) {
+                    state.reset_failures.note(Failures::one(fault));
+                }
                 // Leave the card in reset rather than half-initialised.
                 let _ = state.uart.deactivate();
                 return Err(fault_to_error(fault));
@@ -375,6 +414,21 @@ impl Card {
         }
         // Fails only once the board is gone; `shutdown` ends the session then.
         let _ = state.check_removal();
+        let now = state.uart.now_us();
+        let reset = state.reset_failures.look(now);
+        let exchange = state.exchange_failures.look(now);
+        let recoveries = state.recoveries.look(now);
+        drop(state);
+        if let Some(r) = reset {
+            pr_warn!("card reader: reset {}\n", r.line(now));
+        }
+        if let Some(r) = exchange {
+            pr_warn!("card reader: exchange {}\n", r.line(now));
+        }
+        // The exchanges succeeded.
+        if let Some(r) = recoveries.filter(|_| log::enabled(Level::Notice)) {
+            pr_notice!("card reader: {}\n", r.line(now));
+        }
     }
 
     fn transmit(&self, arg: &mut TransferArg) -> Result {
@@ -391,8 +445,13 @@ impl Card {
             .session
             .as_mut()
             .ok_or_else(|| errno(bindings::ENOTCONN))?;
-        match session.transceive(&mut state.uart, &arg.command[..len], &mut arg.response) {
+        let before = session.stats();
+        let result = session.transceive(&mut state.uart, &arg.command[..len], &mut arg.response);
+        match result {
             Ok(n) => {
+                if let Some(r) = recoveries(&before, &session.stats()) {
+                    state.recoveries.note(r);
+                }
                 arg.response_len = n as u32;
                 Ok(())
             }
@@ -402,6 +461,9 @@ impl Card {
                 Err(ENODEV)
             }
             Err(err) => {
+                if !matches!(err, t1::Error::Io(fault) if !reader_fault(fault)) {
+                    state.exchange_failures.note(Failures::one(err));
+                }
                 // The session is gone; the card must be reset before it can be used again.
                 state.abandon_session();
                 Err(match err {

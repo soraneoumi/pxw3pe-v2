@@ -3,7 +3,15 @@
 //! Register access to the ASV5220 bridge shared by all parts of the driver: BAR0, the GPIO
 //! registers and the I2C bus.
 
-use crate::proto::i2c::{self, Engine};
+use crate::{
+    log::{self, Level},
+    proto::{
+        episodes::Source,
+        i2c::{self, Engine},
+        tally::BusResets,
+    },
+};
+use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::{
     c_str,
     device::Core,
@@ -37,9 +45,13 @@ pub(crate) struct Board {
     /// Orders read-modify-writes of [`GPIO`] and `GPIO_OUT`.
     #[pin]
     gpio: SpinLock<()>,
-    /// The I2C bus: one transaction sequence at a time.
+    /// The I2C bus: one transaction sequence at a time. It guards the episodes of the engine
+    /// resets that `residue_resets` counts.
     #[pin]
-    i2c: Mutex<()>,
+    i2c: Mutex<Source<BusResets>>,
+    /// Resets of the I2C engine because a transaction found residue of an earlier one
+    /// (`i2c::Regs::residue_reset`), since the bus was last taken.
+    residue_resets: AtomicU32,
     epoch: Instant<Monotonic>,
 }
 
@@ -50,7 +62,8 @@ impl Board {
             try_pin_init!(Board {
                 bar <- pdev.iomap_region_sized::<BAR0_SIZE>(0, c_str!("pxw3pe")),
                 gpio <- new_spinlock!(()),
-                i2c <- new_mutex!(()),
+                i2c <- new_mutex!(Source::new()),
+                residue_resets: AtomicU32::new(0),
                 epoch: Instant::now(),
             }),
             GFP_KERNEL,
@@ -106,8 +119,26 @@ impl Board {
     }
 
     /// Takes the I2C bus for a sequence of transactions.
+    ///
+    /// The resets of residue are counted by the engine while the bus is held and taken into their
+    /// episodes here, at the next use of the bus, so a reset is logged no sooner than that and an
+    /// episode ends only at the first use after its quiet time. That is soon enough: residue is
+    /// left by traffic, and the status poll of an open frontend uses the bus every 200 ms. The
+    /// line is a notice: the transaction that found the residue went on after the reset.
     pub(crate) fn bus(&self) -> Bus<'_> {
-        let guard = self.i2c.lock();
+        let mut guard = self.i2c.lock();
+        let resets = self.residue_resets.swap(0, Ordering::Relaxed);
+        if resets != 0 {
+            guard.note(BusResets {
+                count: u64::from(resets),
+            });
+        }
+        let now = self.now_us();
+        if let Some(report) = guard.look(now) {
+            if log::enabled(Level::Notice) {
+                pr_notice!("I2C engine: {}\n", report.line(now));
+            }
+        }
         let engine = Engine::new(BoardRegs(self), &i2c::MAP);
         Bus {
             _guard: guard,
@@ -156,6 +187,10 @@ impl i2c::Regs for BoardRegs<'_> {
     fn now_us(&self) -> u64 {
         self.0.now_us()
     }
+
+    fn residue_reset(&self) {
+        self.0.residue_resets.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The demodulator cores' gateway register: what is written behind it goes to the tuner.
@@ -168,7 +203,7 @@ pub(crate) const GATE_MAX: usize = 16;
 /// The I2C bus, held for one sequence of transactions. Gateway reads and read-modify-writes are
 /// done within one `Bus`, so no other transaction can come between their parts.
 pub(crate) struct Bus<'a> {
-    _guard: MutexGuard<'a, ()>,
+    _guard: MutexGuard<'a, Source<BusResets>>,
     engine: Engine<BoardRegs<'a>>,
 }
 
