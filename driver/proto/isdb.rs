@@ -51,7 +51,7 @@ pub(crate) enum Error<E> {
     Bus(E),
     /// The satellite tuner's VCO calibration did not finish.
     Calibration,
-    /// The terrestrial tuner is not an NM120; carries the chip ID it reported.
+    /// The terrestrial tuner is not an NMI120; carries the chip ID it reported.
     UnsupportedChip(u32),
     /// The frequency is outside what the adapter accepts. Nothing was written.
     Frequency,
@@ -133,7 +133,7 @@ impl<H: Hw> TdaBus for TdaGate<'_, H> {
     }
 }
 
-/// Register access to the NM120 behind the terrestrial core at `addr`. The 8-bit
+/// Register access to the NMI120 behind the terrestrial core at `addr`. The 8-bit
 /// registers are the 16-bit addresses 0x0000..0x00FF, so both widths share the framing: the
 /// 16-bit address big endian, then the value (little endian, 8 or 32 bits).
 struct NmiGate<'a, H: Hw> {
@@ -233,7 +233,7 @@ pub(crate) fn init_s<H: Hw>(hw: &mut H, addr: u8) -> Result<(), Error<H::Error>>
     Ok(())
 }
 
-/// Initialises the ISDB-T core at `addr` and its tuner, which must be an NM120. Returns
+/// Initialises the ISDB-T core at `addr` and its tuner, which must be an NMI120. Returns
 /// the tuner's state for [`tune_t`].
 pub(crate) fn init_t<H: Hw>(hw: &mut H, addr: u8) -> Result<Nmi, Error<H::Error>> {
     write_all(hw, addr, &tc::INIT_T)?;
@@ -425,11 +425,11 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Fail(usize);
 
-    /// NM120 chip ID: `id & 0xFFF00` = 0x12000.
-    const NM120: u32 = 0x0001_2003;
+    /// NMI120 chip ID: `id & 0xFFF00` = 0x12000.
+    const NMI120: u32 = 0x0001_2003;
 
     /// A bus that logs every call and models the chips: demodulator registers, the TDA2014x
-    /// behind `TDA_ADDR` and the NM120 behind `NMI_ADDR` (both reachable through any core).
+    /// behind `TDA_ADDR` and the NMI120 behind `NMI_ADDR` (both reachable through any core).
     /// Bus calls are numbered from 0; the call `fail_at` fails with its number, is logged and
     /// changes nothing. Cores outside `present` do not answer (every call to them fails).
     struct Fake {
@@ -446,7 +446,7 @@ mod tests {
     impl Fake {
         fn new() -> Self {
             let mut nmi32 = HashMap::new();
-            nmi32.insert(0x3FC, NM120);
+            nmi32.insert(0x3FC, NMI120);
             Fake {
                 log: Vec::new(),
                 present: (0x10..0x18).collect(),
@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(bus.read8(0x2B), Ok(0x91));
         bus.write32(0x1C0, 0x2D8C_19C7).unwrap();
         assert_eq!(bus.read32(0x1C0), Ok(0x2D8C_19C7));
-        assert_eq!(bus.read32(0x3FC), Ok(NM120));
+        assert_eq!(bus.read32(0x3FC), Ok(NMI120));
         bus.sleep_ms(7);
         assert_eq!(
             hw.log,
@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn sleep_stops_the_core_first_and_wake_restarts_it_last() {
         let gateway = |op: &Op| matches!(op, GateWrite(..) | GateRead(..) | Sleep(_));
-        // ISDB-T core with its NM120.
+        // ISDB-T core with its NMI120.
         let mut hw = Fake::new();
         let mut nmi = init_t(&mut hw, 0x12).unwrap();
         hw.log.clear();

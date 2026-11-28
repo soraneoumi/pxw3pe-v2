@@ -197,7 +197,7 @@ impl i2c::Regs for BoardRegs<'_> {
 const GATEWAY: u8 = 0xFE;
 
 /// Longest payload [`Bus::gate_write`] and [`Bus::gate_read`] forward to a tuner; the driver's own
-/// accesses need at most 6 bytes (an NM120 32-bit write).
+/// accesses need at most 6 bytes (an NMI120 32-bit write).
 pub(crate) const GATE_MAX: usize = 16;
 
 /// The I2C bus, held for one sequence of transactions. Gateway reads and read-modify-writes are

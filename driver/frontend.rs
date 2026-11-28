@@ -208,7 +208,7 @@ pub(crate) struct Core {
     routing: Routing,
     /// The mutex of a demodulator core serialises everything done to the core and the tuner
     /// behind it. The satellite cores share one, with the LNA choice of their TDA2014x; each
-    /// terrestrial core owns the state of its NM120, which exists once `init_chips` has run.
+    /// terrestrial core owns the state of its NMI120, which exists once `init_chips` has run.
     #[pin]
     sat: Mutex<SatState>,
     #[pin]

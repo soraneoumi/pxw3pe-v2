@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Newport Media NM120 terrestrial tuner (8-bit I2C address 0xCE behind the demodulator gateway).
+//! Newport Media NMI120 terrestrial tuner (8-bit I2C address 0xCE behind the demodulator gateway).
 //!
 //! The register sequences are the revealed ones. Only what the board reaches is implemented:
 //! standard 6 (digital 6 MHz), output mode 2 (digital low IF of 4 MHz), no frequency offset, no
-//! spectrum inversion and none of the override fields, and sleep and wake. The NM130/NM131 parts
+//! spectrum inversion and none of the override fields, and sleep and wake. The NMI130/NMI131 parts
 //! and analogue standards are not.
 //!
 //! The wire format (the gateway prefix and the register payloads) belongs to the caller; this
@@ -34,12 +34,12 @@ pub(crate) trait NmiBus {
     fn sleep_ms(&mut self, ms: u32);
 }
 
-/// Why an NM120 operation failed.
+/// Why an NMI120 operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NmiError<E> {
     /// A bus transaction failed.
     Bus(E),
-    /// The chip ID register holds this value, which is not an NM120.
+    /// The chip ID register holds this value, which is not an NMI120.
     UnsupportedChip(u32),
     /// The RF frequency is outside [`RF_MIN_HZ`]..=[`RF_MAX_HZ`].
     Frequency,
@@ -129,8 +129,8 @@ const RF_DEFAULTS: [(u8, u8); 30] = [
 /// Baseband defaults written at init.
 const BB_DEFAULTS: [(u16, u32); 2] = [(0x164, 0x0000_0800), (0x1C0, 0x2D8C_19C7)];
 
-/// NM120 specific RF registers written at init.
-const NM120_TABLE: [(u8, u8); 9] = [
+/// NMI120 specific RF registers written at init.
+const NMI120_TABLE: [(u8, u8); 9] = [
     (0x0E, 0x45),
     (0x1B, 0x0E),
     (0x23, 0xFF),
@@ -240,7 +240,7 @@ impl Pll {
     }
 }
 
-/// State of one NM120 that the tune path needs between calls.
+/// State of one NMI120 that the tune path needs between calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Nmi {
     /// Last value written to register 0x05, `None` until the first write. Starting from an assumed
@@ -290,9 +290,9 @@ fn write32<B: NmiBus>(bus: &mut B, addr: u16, value: u32) -> Result<(), NmiError
     bus.write32(addr, value).map_err(NmiError::Bus)
 }
 
-/// Whether `id` is an NM120. The NM130 (`id & 0xFFFF00` = 0x013000 or 0x813000) and NM131
+/// Whether `id` is an NMI120. The NMI130 (`id & 0xFFFF00` = 0x013000 or 0x813000) and NMI131
 /// (`id & 0xFFF00` = 0x13100) patterns exist but are not supported here.
-fn is_nm120(id: u32) -> bool {
+fn is_nmi120(id: u32) -> bool {
     id & 0xF_FF00 == 0x1_2000
 }
 
@@ -305,7 +305,7 @@ impl Nmi {
     /// saves when it runs and never writes 0x00, and the driver has no such log line.
     pub(crate) fn init<B: NmiBus>(bus: &mut B) -> Result<Self, NmiError<B::Error>> {
         let id = bus.read32(REG_CHIP_ID).map_err(NmiError::Bus)?;
-        if !is_nm120(id) {
+        if !is_nmi120(id) {
             return Err(NmiError::UnsupportedChip(id));
         }
 
@@ -314,7 +314,7 @@ impl Nmi {
         }
 
         // The LDO bypass is forced to the board configuration (0 = not bypassed) on every write of
-        // this register (as revealed); the NM120 table below does not touch it
+        // this register (as revealed); the NMI120 table below does not touch it
         // again.
         let ldo = bus.read8(REG_LDO).map_err(NmiError::Bus)?;
         write8(bus, REG_LDO, ldo & !LDO_BYPASS)?;
@@ -322,7 +322,7 @@ impl Nmi {
         for &(addr, value) in &BB_DEFAULTS {
             write32(bus, addr, value)?;
         }
-        for &(reg, value) in &NM120_TABLE {
+        for &(reg, value) in &NMI120_TABLE {
             write8(bus, reg, value)?;
         }
 
@@ -338,7 +338,7 @@ impl Nmi {
     /// Stops the tuner: the sleep sequence without the parts that act on the RF front end. The
     /// revealed sequence starts with a tune to 474 MHz in another standard, which the next tune
     /// overwrites in full, and it writes register 0x00, register 0x05 and bit 6 of register 0x07.
-    /// Those three are left out because they disturb the NM120 that takes its signal from this
+    /// Those three are left out because they disturb the NMI120 that takes its signal from this
     /// one's loop-through output (the second tuner is treated like the first, on which this was
     /// measured): measured step by step with the stopped tuner locked to a channel, as it is when its
     /// frontend closes, clearing 0x07 bit 6 was followed by losses of sync of the other tuner in 25
@@ -465,7 +465,7 @@ impl Nmi {
         let reg1d = bus.read8(0x1D).map_err(NmiError::Bus)?;
         write8(bus, 0x1D, (reg1d & 0x1F) | (pll.band << 5))?;
 
-        // Register 0x1B is not touched on the NM120.
+        // Register 0x1B is not touched on the NMI120.
         if fr >= 300_000_000 {
             write8(bus, 0x25, 0xF4)?;
             write8(bus, 0x27, 0xEF)?;
@@ -553,7 +553,7 @@ impl Nmi {
         write32(bus, 0x210, reg210)?;
 
         // Register 0x104: digital standard, bits 14..11 = 1, bit 15 = 1, bits 19..16 from the
-        // clock, bit 21 (mode 2), bit 23 (NM120).
+        // clock, bit 21 (mode 2), bit 23 (NMI120).
         let clk_bits = if clk > 0x38_3FFC {
             2
         } else if clk > 0x1C_1FF8 {
@@ -711,7 +711,7 @@ mod tests {
         fn sleep_ms(&mut self, _ms: u32) {}
     }
 
-    /// The log of `init` on an NM120 whose register 0x36 reads `ldo`: the init sequence in order.
+    /// The log of `init` on an NMI120 whose register 0x36 reads `ldo`: the init sequence in order.
     fn init_log(ldo: u8) -> Vec<Op> {
         let mut log = vec![R32(0x3FC)];
         for (reg, v) in [
@@ -791,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn nm120_ids_are_accepted() {
+    fn nmi120_ids_are_accepted() {
         // Bits 31..20 and 7..0 do not take part in the test.
         for id in [0x1_2000, 0x1_20FF, 0x0001_2034, 0xFFF1_2000, 0xABC1_2055] {
             let mut bus = Fake::new(id);
@@ -801,7 +801,7 @@ mod tests {
 
     #[test]
     fn other_ids_are_rejected_without_a_write() {
-        // NM131, NM130 (both patterns), near misses of NM120, zero, all ones, a random value.
+        // NMI131, NMI130 (both patterns), near misses of NMI120, zero, all ones, a random value.
         for id in [
             0x1_3100,
             0x1_3155,
