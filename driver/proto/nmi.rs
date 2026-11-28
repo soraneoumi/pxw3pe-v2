@@ -57,12 +57,15 @@ pub(crate) const RF_MAX_HZ: u32 = 768_000_000;
 /// Chip ID register (32-bit).
 const REG_CHIP_ID: u16 = 0x3FC;
 
-/// RF gain register (8-bit) and its value for gain level 0, the chosen gain. The library calls it
-/// the loop-through gain, but on the card bit 4 is a gain stage in the tuner's own path: clearing
-/// it costs 6 to 7 dB of C/N. No other bit, nor the reset value 0xFF, made a measurable
-/// difference; 0xFB is kept as the reference value.
-const REG_RF_GAIN: u8 = 0x0A;
-const RF_GAIN: u8 = 0xFB;
+/// Loop-through register (8-bit) and its value, the revealed one for level 0. Bit 4 switches the
+/// output that passes the antenna signal on to the next tuner, and on the card the second
+/// terrestrial tuner (tuner 3) takes its signal from the first (tuner 2): clearing the bit on the
+/// first leaves its own C/N as it was and costs the second about 9 dB, and clearing it on the
+/// second changes neither (measured on the card). So it stays set on both, asleep too
+/// ([`SLEEP_LOOP_THROUGH`]). No other bit, nor the reset value 0xFF, made a measurable
+/// difference on either tuner.
+const REG_LOOP_THROUGH: u8 = 0x0A;
+const LOOP_THROUGH: u8 = 0xFB;
 
 /// LDO register (8-bit); bit 7 is the LDO bypass, which this board leaves off.
 const REG_LDO: u8 = 0x36;
@@ -74,13 +77,22 @@ const REG_BB_CTRL: u16 = 0x104;
 const BB_RUN: u32 = 0x21;
 const BB_HOLD: u32 = 0x10;
 
-/// What sleep writes to the 8-bit registers it saves: analogue gains off, RF gain register 0xF4
-/// with the revealed level 3, and the LDO at 0x78 (bypass bit clear).
+/// What sleep writes to the 8-bit registers it saves: analogue gains off, the loop-through
+/// register 0xF4 with the revealed level 3, which keeps bit 4 set so that the tuner behind this
+/// one still gets its signal, and the LDO at 0x78 (bypass bit clear).
 const SLEEP_ANALOGUE_GAIN: u8 = 0x00;
-const SLEEP_RF_GAIN: u8 = 0xF7;
+const SLEEP_LOOP_THROUGH: u8 = 0xF7;
 const SLEEP_LDO: u8 = 0x78;
 
 /// RF defaults written at init, in order.
+///
+/// 0x2B = 0x91 has bit 5 clear, which leaves the tuner's gain to the chip: it runs two gain loops
+/// of its own, and with this value it steps the second one itself, following the input within
+/// tens of milliseconds, while a steady input leaves it still (measured on the card). Bit 5 set
+/// fixes that step from the low five bits. A fixed step was measured against this on channels from
+/// 9 to 34 dB C/N: no step was better by more than half a dB once both tuners used it, the low
+/// ones cost 1 to 3 dB and the highest overloaded, so the chip keeps the loop and with it the
+/// adaptation to whatever signal the card is given.
 const RF_DEFAULTS: [(u8, u8); 30] = [
     (0x06, 0x48),
     (0x07, 0x40),
@@ -285,8 +297,8 @@ fn is_nm120(id: u32) -> bool {
 }
 
 impl Nmi {
-    /// Identifies the chip and brings it to the state of the revealed init sequence, with RF gain
-    /// register 0x0A = 0xFB.
+    /// Identifies the chip and brings it to the state of the revealed init sequence, with the
+    /// loop-through register 0x0A = 0xFB.
     ///
     /// The sequence also reads registers 0x00, 0x34 and 0x35 into shadows and the chip ID
     /// a second time for a log line. Neither is done here: [`Nmi::sleep`] reads what it
@@ -314,7 +326,7 @@ impl Nmi {
             write8(bus, reg, value)?;
         }
 
-        write8(bus, REG_RF_GAIN, RF_GAIN)?;
+        write8(bus, REG_LOOP_THROUGH, LOOP_THROUGH)?;
 
         Ok(Nmi {
             reg05: None,
@@ -326,8 +338,9 @@ impl Nmi {
     /// Stops the tuner: the sleep sequence without the parts that act on the RF front end. The
     /// revealed sequence starts with a tune to 474 MHz in another standard, which the next tune
     /// overwrites in full, and it writes register 0x00, register 0x05 and bit 6 of register 0x07.
-    /// Those three are left out because they disturb the other NM120, which shares the antenna
-    /// feed: measured step by step with the stopped tuner locked to a channel, as it is when its
+    /// Those three are left out because they disturb the NM120 that takes its signal from this
+    /// one's loop-through output (the second tuner is treated like the first, on which this was
+    /// measured): measured step by step with the stopped tuner locked to a channel, as it is when its
     /// frontend closes, clearing 0x07 bit 6 was followed by losses of sync of the other tuner in 25
     /// of 40 rounds (none in the control windows) and kept them coming until it was set again; the
     /// writes of 0x00 and 0x05 drew every such loss in an earlier measurement, and once the other
@@ -346,7 +359,7 @@ impl Nmi {
         let mut read = |reg| bus.read8(reg).map_err(NmiError::Bus);
         let saved = Saved {
             reg09: read(0x09)?,
-            reg0a: read(REG_RF_GAIN)?,
+            reg0a: read(REG_LOOP_THROUGH)?,
             reg34: read(0x34)?,
             reg35: read(0x35)?,
             reg36: read(REG_LDO)?,
@@ -357,7 +370,7 @@ impl Nmi {
         modify8(bus, 0x0B, 0, 0x10)?;
         write8(bus, 0x34, SLEEP_ANALOGUE_GAIN)?;
         write8(bus, 0x35, SLEEP_ANALOGUE_GAIN)?;
-        write8(bus, REG_RF_GAIN, SLEEP_RF_GAIN)?;
+        write8(bus, REG_LOOP_THROUGH, SLEEP_LOOP_THROUGH)?;
         write8(bus, REG_LDO, SLEEP_LDO)
     }
 
@@ -372,7 +385,7 @@ impl Nmi {
         modify8(bus, 0x0B, 0x10, 0)?;
         write8(bus, 0x34, saved.reg34)?;
         write8(bus, 0x35, saved.reg35)?;
-        write8(bus, REG_RF_GAIN, saved.reg0a)?;
+        write8(bus, REG_LOOP_THROUGH, saved.reg0a)?;
         write8(bus, REG_LDO, saved.reg36 & !LDO_BYPASS)?;
         modify8(bus, 0x09, saved.reg09 & 0x10, 0)?;
         self.asleep = None;
