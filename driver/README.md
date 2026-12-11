@@ -43,11 +43,11 @@ sudo depmod -a
 Copy only the sources, not build output, into the DKMS source directory:
 
 ```sh
-sudo mkdir -p /usr/src/pxw3pe-0.1.0
+sudo mkdir -p /usr/src/pxw3pe-0.1.2
 sudo cp -r dkms.conf Kbuild Makefile *.rs *_glue.[ch] proto uapi \
-    /usr/src/pxw3pe-0.1.0/
-sudo dkms add pxw3pe/0.1.0
-sudo dkms install pxw3pe/0.1.0 -k <kernel release>
+    /usr/src/pxw3pe-0.1.2/
+sudo dkms add pxw3pe/0.1.2
+sudo dkms install pxw3pe/0.1.2 -k <kernel release>
 ```
 
 DKMS builds against `/lib/modules/<kernel release>/build`, so it needs headers with the Rust
@@ -88,8 +88,8 @@ report version 0x11.
   API defines it, on BS and CS alike; any other value selects no stream and the demodulator
   outputs any TS. The TSID is written on every tune.
 - A tune that fails is reported as no lock until the next tune.
-- Lock and signal bits follow the mainline TC90522 decoding; ISDB-T lock additionally needs the
-  mode check `(0xB0 & 0x0F) >= 8`. The C/N is reported with lock only.
+- Lock and signal bits are decoded from the demodulator's status registers; ISDB-T lock
+  additionally needs the mode check `(0xB0 & 0x0F) >= 8`. The C/N is reported with lock only.
 - Packets flagged with a transport error are delivered (the demux flags them); null packets are
   dropped.
 - All four streams arrive on one DMA port and are told apart by the sync byte tag of their
@@ -111,6 +111,60 @@ report version 0x11.
 - After a tune the packets are dropped until the demodulator has reported lock for 0.5 s, so
   that a recording does not start with the losses of signal acquisition (and of the LNA
   comparison of a satellite tuner's first tune).
+
+## Kernel log
+
+Whatever loses packets or fails leaves a line in the kernel log. Faults that can repeat are
+logged in episodes: one line when an episode ends (after a second without the fault), and while
+it lasts one after 1, 2, 4, ... seconds. An episode that begins within a minute of the previous
+one shares later lines with its neighbours ("not logged before it", "not logged yet"), and the
+time between those lines doubles up to an hour, so a fault that keeps coming back cannot flood
+the log, while an isolated event always has a line of its own.
+
+- `tuner N: 15 continuity errors on 8 PIDs (0x0111 ...) over 331 ms`: the packets delivered to
+  the tuner's demux were checked as a reader in user space would check them. This is the line
+  that matches a recorder's drop count, whatever the cause. The demodulator does not output
+  packets it cannot correct, so they show here and not as transport errors.
+- `tuner N (527142857 Hz): demodulator: no lock in 3 status polls; layer B: up to 512 of 512
+  packets uncorrected per measurement; lowest C/N 17.8 dB`: what the status poll (every 200 ms
+  while the frontend is open) read from the demodulator while the tuner's packets were being
+  delivered. An ISDB-T measurement is 512 packets of a layer (46 ms for a 12-segment 64QAM 3/4
+  layer, about 2 s for a one-segment layer) and counts the packets the demodulator could not
+  correct; the poll sees one measurement in several on a fast layer, so the numbers show that
+  and why packets were lost, not how many. Continuity errors with such a line next to them were
+  lost before the demodulator: the signal. Without one, look for the port lines below.
+- `tuner N (1433080 kHz): demodulator: high layer: up to 1319 errors per measurement of 49152
+  packets; lowest C/N 8.9 dB`: the same for a satellite tuner, whose count (one measurement
+  takes 1.7 s) includes errors that are still corrected: a weak transponder has this without
+  losing a packet, so it is a notice unless the lock was lost or the count reached the whole
+  measurement, and a loss shows as continuity errors.
+- `TS input overflowed N times, packets were lost`, `port B: N DMA transfers failed ...`,
+  `port B: packet sync lost N times, port restarted`, `port B: N packets without a tuner tag
+  dropped ...`: losses between the demodulators and the driver. An overflow means the host did
+  not take a transfer in time (see "Using the tuners").
+- `tuner N: tuning to ... failed: ...`, `tuner N: status read failed N times (first: ...)`,
+  `LNB supply: ...`, `card reader: ...`, `I2C engine: ...`: operations that failed, with the
+  cause; the caller only gets an error code.
+- `satellite tuner N: the transponder does not carry TSID 0x....` (a notice): the frontend
+  reports no lock for a stream the transponder does not have, once per tune.
+
+By default only errors are logged: lines about lost data and failed operations. Two more levels
+can be switched on through `/dev/pxw3pe-lnbN` (`PXW3PE_SET_LOG_LEVEL`, `uapi/pxw3pe_lnb.h`):
+notices, which adds what happened without loss or was recovered from (a satellite tuner's error
+count below a total loss, the missing TSID, the single untagged packet a core sends when it
+restarts, card exchanges that needed a retransmission, a removed card, a cleared LNB fault, a
+reset of the I2C engine before a transaction), and info, which adds routine lines (the LNA
+comparison of a satellite tune). The level is the driver's, for all boards, and is back at
+errors after every load of the module:
+
+```sh
+python3 -c 'import fcntl,struct; fcntl.ioctl(open("/dev/pxw3pe-lnb0","rb"), 0x4004BA21, struct.pack("<I", 1))'
+```
+
+(0 errors, 1 notices, 2 info; `0x8004BA20` reads the level back.)
+
+What the driver cannot see is a reader that is too slow: when the demux or dvr buffer of the DVB
+core overflows, the read returns `EOVERFLOW` to the program and nothing is logged.
 
 ## LNB supply
 
@@ -143,12 +197,14 @@ If the supply cannot be switched off (I2C failure), the driver logs "LNB supply 
 
 - No suspend/resume: the Rust PCI bindings of the targeted kernels have no power-management
   callbacks, and the chips lose their state in suspend. Unload the module before suspending.
-- Almost no gain control: the tuners run with fixed gain values. The one exception is the input LNA
-  of the satellite tuners, whose two useful settings the driver compares by C/N on the first lock
-  after a satellite frontend was opened while the other one is closed, keeping the better one for
-  both tuners until both frontends are closed; that first tune takes about a second longer. The two
-  tuners share the antenna input, and switching the LNA gain of one takes the other's carrier away
-  for up to 150 ms, so the comparison never runs while the other tuner may be streaming.
+- The driver steers gain in one place only. The terrestrial tuners adjust their gain themselves, in
+  two loops inside the chip that follow the signal, and the driver leaves that to them. The
+  satellite tuners run with fixed gain values, except for their input LNA, whose two useful
+  settings the driver compares by C/N on the first lock after a satellite frontend was opened
+  while the other one is closed, keeping the better one for both tuners until both frontends are
+  closed; that first tune takes about a second longer. The two tuners share the antenna input, and
+  switching the LNA gain of one takes the other's carrier away for up to 150 ms, so the comparison
+  never runs while the other tuner may be streaming.
 
 ## Card reader
 

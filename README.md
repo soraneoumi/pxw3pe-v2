@@ -38,10 +38,10 @@ kernel/build-kernel.sh 6.18.59
 ```sh
 sudo -i
 install -D -m 0644 kernel/dkms-kernel-key.conf /etc/dkms/framework.conf.d/kernel-key.conf
-mkdir -p /usr/src/pxw3pe-0.1.0
-cp -r driver/* /usr/src/pxw3pe-0.1.0/
-dkms add pxw3pe/0.1.0
-dkms install pxw3pe/0.1.0 -k $(uname -r)
+mkdir -p /usr/src/pxw3pe-0.1.2
+cp -r driver/* /usr/src/pxw3pe-0.1.2/
+dkms add pxw3pe/0.1.2
+dkms install pxw3pe/0.1.2 -k $(uname -r)
 modprobe pxw3pe
 ```
 
