@@ -2,10 +2,9 @@
 
 //! Newport Media NMI120 terrestrial tuner (8-bit I2C address 0xCE behind the demodulator gateway).
 //!
-//! The register sequences are the revealed ones. Only what the board reaches is implemented:
-//! standard 6 (digital 6 MHz), output mode 2 (digital low IF of 4 MHz), no frequency offset, no
-//! spectrum inversion and none of the override fields, and sleep and wake. The NMI130/NMI131 parts
-//! and analogue standards are not.
+//! Only what the board reaches is implemented: standard 6 (digital 6 MHz), output mode 2 (digital
+//! low IF of 4 MHz), no frequency offset, no spectrum inversion and none of the override fields,
+//! and sleep and wake. The NMI130/NMI131 parts and analogue standards are not.
 //!
 //! The wire format (the gateway prefix and the register payloads) belongs to the caller; this
 //! module works at register level through [`NmiBus`]. Every bus error is returned at once;
@@ -57,13 +56,12 @@ pub(crate) const RF_MAX_HZ: u32 = 768_000_000;
 /// Chip ID register (32-bit).
 const REG_CHIP_ID: u16 = 0x3FC;
 
-/// Loop-through register (8-bit) and its value, the revealed one for level 0. Bit 4 switches the
-/// output that passes the antenna signal on to the next tuner, and on the card the second
-/// terrestrial tuner (tuner 3) takes its signal from the first (tuner 2): clearing the bit on the
-/// first leaves its own C/N as it was and costs the second about 9 dB, and clearing it on the
-/// second changes neither (measured on the card). So it stays set on both, asleep too
-/// ([`SLEEP_LOOP_THROUGH`]). No other bit, nor the reset value 0xFF, made a measurable
-/// difference on either tuner.
+/// Loop-through register (8-bit) and its value. Bit 4 switches the output that passes the antenna
+/// signal on to the next tuner, and on the card the second terrestrial tuner (tuner 3) takes its
+/// signal from the first (tuner 2): clearing the bit on the first leaves its own C/N as it was and
+/// costs the second about 9 dB, and clearing it on the second changes neither. So it stays set on
+/// both, asleep too ([`SLEEP_LOOP_THROUGH`]). No other bit, nor the reset value 0xFF, made a
+/// measurable difference on either tuner.
 const REG_LOOP_THROUGH: u8 = 0x0A;
 const LOOP_THROUGH: u8 = 0xFB;
 
@@ -77,22 +75,22 @@ const REG_BB_CTRL: u16 = 0x104;
 const BB_RUN: u32 = 0x21;
 const BB_HOLD: u32 = 0x10;
 
-/// What sleep writes to the 8-bit registers it saves: analogue gains off, the loop-through
-/// register 0xF4 with the revealed level 3, which keeps bit 4 set so that the tuner behind this
-/// one still gets its signal, and the LDO at 0x78 (bypass bit clear).
+/// What sleep writes to the 8-bit registers it saves: analogue gains off, the loop-through register
+/// 0xF4 with level 3, which keeps bit 4 set so that the tuner behind this one still gets its
+/// signal, and the LDO at 0x78 (bypass bit clear).
 const SLEEP_ANALOGUE_GAIN: u8 = 0x00;
 const SLEEP_LOOP_THROUGH: u8 = 0xF7;
 const SLEEP_LDO: u8 = 0x78;
 
 /// RF defaults written at init, in order.
 ///
-/// 0x2B = 0x91 has bit 5 clear, which leaves the tuner's gain to the chip: it runs two gain loops
-/// of its own, and with this value it steps the second one itself, following the input within
-/// tens of milliseconds, while a steady input leaves it still (measured on the card). Bit 5 set
-/// fixes that step from the low five bits. A fixed step was measured against this on channels from
-/// 9 to 34 dB C/N: no step was better by more than half a dB once both tuners used it, the low
-/// ones cost 1 to 3 dB and the highest overloaded, so the chip keeps the loop and with it the
-/// adaptation to whatever signal the card is given.
+/// 0x2B = 0x91 has bit 5 clear, which leaves the LNA gain to the chip: it steps the LNA itself,
+/// following the input within tens of milliseconds, while a steady input leaves it still; a
+/// baseband gain loop runs as well, in every mode. Bit 5 set fixes the LNA gain from the low five
+/// bits, a higher code giving more gain. Against this on channels from 9 to 34 dB C/N, no fixed
+/// code was better by more than half a dB once both tuners used it, the highest gains (0x0D and
+/// above) cost 1 to 3 dB and the lowest (0x03) lost almost 5 dB on a weak channel, so the chip
+/// keeps the loop and with it the adaptation to whatever signal the card is given.
 const RF_DEFAULTS: [(u8, u8); 30] = [
     (0x06, 0x48),
     (0x07, 0x40),
@@ -297,7 +295,7 @@ fn is_nmi120(id: u32) -> bool {
 }
 
 impl Nmi {
-    /// Identifies the chip and brings it to the state of the revealed init sequence, with the
+    /// Identifies the chip and brings it to the state of the init sequence, with the
     /// loop-through register 0x0A = 0xFB.
     ///
     /// The sequence also reads registers 0x00, 0x34 and 0x35 into shadows and the chip ID
@@ -314,8 +312,7 @@ impl Nmi {
         }
 
         // The LDO bypass is forced to the board configuration (0 = not bypassed) on every write of
-        // this register (as revealed); the NMI120 table below does not touch it
-        // again.
+        // this register; the NMI120 table below does not touch it again.
         let ldo = bus.read8(REG_LDO).map_err(NmiError::Bus)?;
         write8(bus, REG_LDO, ldo & !LDO_BYPASS)?;
 
@@ -335,19 +332,19 @@ impl Nmi {
         })
     }
 
-    /// Stops the tuner: the sleep sequence without the parts that act on the RF front end. The
-    /// revealed sequence starts with a tune to 474 MHz in another standard, which the next tune
-    /// overwrites in full, and it writes register 0x00, register 0x05 and bit 6 of register 0x07.
-    /// Those three are left out because they disturb the NMI120 that takes its signal from this
-    /// one's loop-through output (the second tuner is treated like the first, on which this was
-    /// measured): measured step by step with the stopped tuner locked to a channel, as it is when its
-    /// frontend closes, clearing 0x07 bit 6 was followed by losses of sync of the other tuner in 25
-    /// of 40 rounds (none in the control windows) and kept them coming until it was set again; the
-    /// writes of 0x00 and 0x05 drew every such loss in an earlier measurement, and once the other
-    /// tuner lost packets within 4 ms of a full sleep. Without them, every step stayed within one
-    /// round of its control window, the other tuner lost packets no more often while this one was
-    /// opened and closed every 4 s than while it stayed asleep or awake, and the stopped tuner
-    /// still delivers nothing (its demodulator sees no signal).
+    /// Stops the tuner: the sleep sequence without the parts that act on the RF front end. That
+    /// sequence starts with a tune to 474 MHz in another standard, which the next tune overwrites
+    /// in full, and it writes register 0x00, register 0x05 and bit 6 of register 0x07. Those three
+    /// are left out because they disturb the NMI120 that takes its signal from this one's
+    /// loop-through output (the second tuner is treated like the first): step by step, with the
+    /// stopped tuner locked to a channel, as it is when its frontend closes, clearing 0x07 bit 6
+    /// was followed by losses of sync of the other tuner in 25 of 40 rounds (none in the control
+    /// windows) and kept them coming until it was set again; the writes of 0x00 and 0x05 drew every
+    /// such loss in an earlier run, and once the other tuner lost packets within 4 ms of a full
+    /// sleep. Without them, every step stayed within one round of its control window, the other
+    /// tuner lost packets no more often while this one was opened and closed every 4 s than while
+    /// it stayed asleep or awake, and the stopped tuner still delivers nothing (its demodulator
+    /// sees no signal).
     ///
     /// A tuner that is asleep already is left as it is: sleeping again would save the values of
     /// the sleep state. The values are saved before the first write, so that a wake restores them
@@ -374,9 +371,9 @@ impl Nmi {
         write8(bus, REG_LDO, SLEEP_LDO)
     }
 
-    /// Restarts a stopped tuner: the wake sequence for the registers [`Nmi::sleep`] writes, and bit
-    /// 4 of register 0x09, which the revealed wake leaves cleared. A tuner that is awake is left as
-    /// it is; after a failed wake, the next one tries again. The next tune programs the frequency.
+    /// Restarts a stopped tuner: restores every register [`Nmi::sleep`] writes, bit 4 of register
+    /// 0x09 included. A tuner that is awake is left as it is; after a failed wake, the next one
+    /// tries again. The next tune programs the frequency.
     pub(crate) fn wake<B: NmiBus>(&mut self, bus: &mut B) -> Result<(), NmiError<B::Error>> {
         let Some(saved) = self.asleep else {
             return Ok(());
@@ -427,10 +424,10 @@ impl Nmi {
         // 1 kHz above the requested frequency is programmed whenever the fractional part is
         // nonzero, so almost every tune is retried. This may be an inverted spur test, but what was
         // meant cannot be told: the same condition picks integer or fractional mode in register
-        // 0x1B on the other parts, which argues for a deliberate polarity. This is kept as
-        // revealed; on the card the exact frequency and the retry gave the same C/N and lock time.
-        // Only the final pass is written to the chip: registers 0x05, 0x08 and 0x09 of the first
-        // pass would be overwritten by the retry pass.
+        // 0x1B on the other parts, which argues for a deliberate polarity. This is kept; the exact
+        // frequency and the retry give the same C/N and lock time. Only the final pass is written
+        // to the chip: registers 0x05, 0x08 and 0x09 of the first pass would be overwritten by the
+        // retry pass.
         let mut pll = Pll::new(rf_hz, xo);
         if pll.frac != 0 {
             pll = Pll::new(rf_hz + RETRY_STEP_HZ, xo);
@@ -510,7 +507,7 @@ impl Nmi {
         if first {
             modify32(bus, 0x234, |v| (v & 0xF1FF_FFFF) | 0x0800_0000)?;
             write32(bus, 0x20C, 0x400)?;
-            // 0x280 is written back unchanged in mode 2 (as revealed).
+            // 0x280 is written back unchanged in mode 2.
             modify32(bus, 0x280, |v| v)?;
             modify32(bus, 0x238, |v| v & 0xFFFF_C000)?;
             modify32(bus, 0x32C, |v| v & 0xBFFF_BFFF)?;

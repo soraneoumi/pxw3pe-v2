@@ -97,9 +97,9 @@ impl Board {
         self.write32((value & !clear) | set, GPIO)
     }
 
-    /// `Set_GPIO(value, mask)`: virtual bit 0 is [`GPIO`] bit 2, bits 1..7 are the low byte of
-    /// `GPIO_OUT` (where bit 0 mirrors virtual bit 0 too). The two read-modify-writes are one
-    /// atomic update, since doing them without a lock is a pitfall.
+    /// Sets the virtual GPIO bits of `mask` to those of `value`: virtual bit 0 is [`GPIO`] bit 2,
+    /// bits 1..7 are the low byte of `GPIO_OUT` (where bit 0 mirrors virtual bit 0 too). The two
+    /// read-modify-writes are one atomic update, since doing them without a lock is a pitfall.
     pub(crate) fn set_gpio(&self, value: u8, mask: u8) -> Option<()> {
         let _guard = self.gpio.lock();
         if mask & 1 != 0 {
@@ -112,7 +112,8 @@ impl Board {
         self.write32((v & !mask) | (value & mask), GPIO_OUT)
     }
 
-    /// `Set_GPIO_Ex(value, mask)`: virtual bits 0..4 are [`GPIO`] bits 3..7.
+    /// Sets the virtual extended GPIO bits of `mask` to those of `value`: virtual bits 0..4 are
+    /// [`GPIO`] bits 3..7.
     pub(crate) fn set_gpio_ex(&self, value: u8, mask: u8) -> Option<()> {
         let (value, mask) = (u32::from(value) << 3, (u32::from(mask) << 3) & 0xF8);
         self.update_gpio(value & mask, mask & !value)

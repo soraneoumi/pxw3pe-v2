@@ -7,9 +7,8 @@
 //! and ISDB-S cores at odd positions of a chip. The caller performs the transactions, so the same
 //! sequences serve every core, and it checks every write.
 //!
-//! The sequences are the revealed ones. Where one is known to be wrong, the mainline decoding
-//! (`drivers/media/dvb-frontends/tc90522.c`, cited as `tc90522.c:function`) or an exact computation
-//! takes its place, and the place says so.
+//! Where a sequence is known to be wrong, an exact decoding or computation takes its place, and the
+//! place says so.
 
 /// Register write `(register, value)`.
 pub(crate) type Write = (u8, u8);
@@ -21,8 +20,8 @@ pub(crate) type Write = (u8, u8);
 /// Initialisation of an ISDB-T core, including its `full` block (the last three writes), which
 /// every init path writes.
 ///
-/// Registers 0xB0..0xB8 are configuration here, although mainline reads 0xB0 and 0xB2..0xB7 as
-/// status: what a write sets and what a read returns differ.
+/// Registers 0xB0..0xB8 are configuration here, although 0xB0 and 0xB2..0xB7 read back as status:
+/// what a write sets and what a read returns differ.
 pub(crate) const INIT_T: [Write; 14] = [
     (0xB0, 0xA0),
     (0xB2, 0x3D),
@@ -43,7 +42,7 @@ pub(crate) const INIT_T: [Write; 14] = [
 
 /// Initialisation of an ISDB-S core with the `full` block (the last three writes).
 ///
-/// 0x17 = 0x00 is the wake value of mainline (`tc90522.c:wakeup_sat`), [`WAKE_S`].
+/// 0x17 = 0x00 is the wake value, [`WAKE_S`].
 pub(crate) const INIT_S: [Write; 9] = [
     (0x13, 0x00),
     (0x15, 0x00),
@@ -58,18 +57,15 @@ pub(crate) const INIT_S: [Write; 9] = [
 ];
 
 /// Stops an ISDB-T core: 0x03 is 0x00 after init and while working, and bit 4 stops the core and
-/// its TS output (measured on the card; mainline's pair 0x90 / 0x80 differs from it in bit 4 only).
-/// [`WAKE_T`] restarts it, and it resumes the channel it was tuned to.
+/// its TS output. [`WAKE_T`] restarts it, and it resumes the channel it was tuned to.
 pub(crate) const SLEEP_T: Write = (0x03, 0x10);
 pub(crate) const WAKE_T: Write = (0x03, 0x00);
 
-/// Stops an ISDB-S core and its TS output, as `tc90522.c:sleep_sat` (measured on the card);
-/// [`WAKE_S`] restarts it.
+/// Stops an ISDB-S core and its TS output; [`WAKE_S`] restarts it.
 pub(crate) const SLEEP_S: Write = (0x17, 0x01);
 pub(crate) const WAKE_S: Write = (0x17, 0x00);
 
-/// ISDB-T writes before the tuner is programmed. 0x25 = 0x00 and 0x23 = 0x4D switch the IF AGC off,
-/// as in `tc90522.c:tc90522_set_if_agc`.
+/// ISDB-T writes before the tuner is programmed. 0x25 = 0x00 and 0x23 = 0x4D switch the IF AGC off.
 pub(crate) const PRE_TUNE_T: [Write; 5] = [
     (0x01, 0x50),
     (0x47, 0x30),
@@ -79,8 +75,7 @@ pub(crate) const PRE_TUNE_T: [Write; 5] = [
 ];
 
 /// ISDB-T writes after the tuner settled. 0x23 = 0x4C switches the IF AGC back on; 0x25 stays 0x00
-/// (0x40 brought nothing on the card). 0x71 = 0x01 enables layers A and B and excludes layer C
-/// (`tc90522.c:tc90522t_set_layers`).
+/// (0x40 brings nothing). 0x71 = 0x01 enables layers A and B and excludes layer C.
 pub(crate) const POST_TUNE_T: [Write; 4] = [(0x23, 0x4C), (0x01, 0x50), (0x71, 0x01), (0x72, 0x24)];
 
 /// ISDB-S writes before the tuner is programmed: IF AGC off (0x0A, 0x10, 0x11) and a reacquire
@@ -92,7 +87,7 @@ pub(crate) const PRE_TUNE_S: [Write; 4] = [(0x0A, 0x00), (0x10, 0xB0), (0x11, 0x
 /// stream that was asked for.
 pub(crate) const POST_TUNE_S: [Write; 3] = [(0x0A, 0xFF), (0x10, 0xB2), (0x11, 0x00)];
 
-/// Restarts the ISDB-S acquisition; written after the TSID, as in `tc90522.c:tc90522_set_frontend`.
+/// Restarts the ISDB-S acquisition; written after the TSID.
 pub(crate) const REACQUIRE_S: Write = (0x03, 0x01);
 
 /// ISDB-S register holding the high byte of the TSID.
@@ -100,8 +95,7 @@ pub(crate) const REG_TSID_HIGH: u8 = 0x8F;
 /// ISDB-S register holding the low byte of the TSID.
 pub(crate) const REG_TSID_LOW: u8 = 0x90;
 
-/// The writes selecting `tsid` (`tc90522.c:tc90522s_set_tsid`). 0xFFFF means "any TS", a decision
-/// of this driver.
+/// The writes selecting `tsid`. 0xFFFF means "any TS", a decision of this driver.
 pub(crate) const fn tsid_writes(tsid: u16) -> [Write; 2] {
     let [high, low] = tsid.to_be_bytes();
     [(REG_TSID_HIGH, high), (REG_TSID_LOW, low)]
@@ -116,8 +110,8 @@ pub(crate) const TSID_LIST_LEN: usize = 16;
 /// Whether the TMCC TSID list `list` (read from [`REG_S_TSID_LIST`]) names `tsid`.
 ///
 /// The demodulator locks on a transponder whatever TSID is selected, and for a TSID the transponder
-/// does not carry it delivers the transponder's first TS (measured): only the list tells whether
-/// the selected stream exists.
+/// does not carry it delivers the transponder's first TS: only the list tells whether the selected
+/// stream exists.
 // `as_chunks` needs Rust 1.88, and the kernel supports older compilers.
 #[allow(clippy::chunks_exact_to_as_chunks)]
 pub(crate) fn tsid_listed(list: &[u8; TSID_LIST_LEN], tsid: u16) -> bool {
@@ -151,15 +145,14 @@ pub(crate) const REG_T_STATUS: u8 = 0x80;
 /// ISDB-T mode register, input of [`status_t`] (its low nibble is part of the lock condition).
 pub(crate) const REG_T_MODE: u8 = 0xB0;
 
-/// fe_status bits of an ISDB-S core from registers 0xC3 and 0xC5
-/// (`tc90522.c:tc90522s_read_status`).
+/// fe_status bits of an ISDB-S core from registers 0xC3 and 0xC5.
 ///
 /// 0xC3 bit 7 set: input level under the minimum, nothing is reported. Otherwise `FE_HAS_SIGNAL`;
 /// bits 6:5 set: no carrier, nothing more. Otherwise carrier, Viterbi and sync; bit 4 set: no lock.
 /// Only with that bit clear, 0xC5 bits 1:0 (TMCC valid) decide `FE_HAS_LOCK`. Deriving the lock
 /// from a BER bin would be a mistake: it reports failed register reads as locked.
 ///
-/// Mainline reads 0xC5 only when 0xC3 shows no reason for "no lock", so a caller may pass any
+/// The decoding reads 0xC5 only when 0xC3 shows no reason for "no lock", so a caller may pass any
 /// `c5` otherwise.
 pub(crate) const fn status_s(c3: u8, c5: u8) -> u32 {
     if c3 & 0x80 != 0 {
@@ -176,8 +169,7 @@ pub(crate) const fn status_s(c3: u8, c5: u8) -> u32 {
     status
 }
 
-/// fe_status bits of an ISDB-T core from registers 0x96, 0x80 and 0xB0
-/// (`tc90522.c:tc90522t_read_status`).
+/// fe_status bits of an ISDB-T core from registers 0x96, 0x80 and 0xB0.
 ///
 /// 0x96 bits 7:5 set: full lock, all five bits are reported. Otherwise 0x80 decides stepwise:
 /// bits 7:4 set: no signal, nothing is reported; else `FE_HAS_SIGNAL | FE_HAS_CARRIER`; bits 3:2
@@ -185,9 +177,9 @@ pub(crate) const fn status_s(c3: u8, c5: u8) -> u32 {
 ///
 /// `FE_HAS_LOCK` additionally requires `(rb0 & 0x0F) >= 8`, a decision of this driver. It applies
 /// on the full-lock path too: the test is on the same chip state, so a lock it denies must not be
-/// reported. The other bits are mainline's alone.
+/// reported. The other bits follow from the registers alone.
 ///
-/// Mainline reads 0x80 only without a full lock; a caller may pass any value for a register the
+/// The decoding reads 0x80 only without a full lock; a caller may pass any value for a register the
 /// decoding does not reach.
 pub(crate) const fn status_t(r96: u8, r80: u8, rb0: u8) -> u32 {
     let lock = if rb0 & 0x0F >= 8 { FE_HAS_LOCK } else { 0 };
@@ -223,8 +215,8 @@ pub(crate) const REG_CN_S: u8 = 0xBC;
 /// Number of bytes of the ISDB-S C/N value.
 pub(crate) const CN_S_LEN: usize = 2;
 
-/// ISDB-T statistics latch: 0x00 is written here before every C/N and BER read and never otherwise
-/// (as revealed); the meaning is unknown, so the write is kept.
+/// ISDB-T statistics latch: 0x00 is written here before every C/N and BER read and never otherwise;
+/// the meaning is unknown, so the write is kept.
 pub(crate) const LATCH_T_STATS: Write = (0xBA, 0x00);
 
 /// Integer dB of the first table entry.
@@ -245,8 +237,7 @@ const CN_TABLE_S: [u32; 29] = [
 ];
 
 /// ISDB-S raw values below this carry no measurement: the register holds the measurement plus an
-/// offset of 3000, as `tc90522.c:tc90522s_get_frontend` subtracts it (`cndat >= 3000`) and the
-/// tables confirm.
+/// offset of 3000, as the tables confirm.
 const CN_S_OFFSET: u16 = 3000;
 
 /// C/N in 0.001 dB for the raw value `raw` of a decreasing table.
@@ -332,13 +323,12 @@ fn be16(b: &[u8]) -> u32 {
 
 /// Error statistics of layers A, B and C of an ISDB-T core, from the burst at [`REG_T_ERRORS`]:
 /// three 24-bit big-endian error counts (0x9D..0xA5), then three 16-bit big-endian measurement
-/// lengths in packets (0xA6..0xAB), which read 512 each (measured on the card).
+/// lengths in packets (0xA6..0xAB), which read 512 each.
 ///
 /// An error count is the number of packets of the layer's last completed measurement that the
-/// decoder could not correct and did not output (measured on the card): it reads 512 of 512
-/// without a signal, 0 on a clean channel, and on a weak channel it follows the packets missing
-/// from the stream. A measurement of a 12-segment 64QAM 3/4 layer takes 46 ms, of a one-segment
-/// QPSK 2/3 layer 1.85 s (measured on the card).
+/// decoder could not correct and did not output: it reads 512 of 512 without a signal, 0 on a clean
+/// channel, and on a weak channel it follows the packets missing from the stream. A measurement of
+/// a 12-segment 64QAM 3/4 layer takes 46 ms, of a one-segment QPSK 2/3 layer 1.85 s.
 pub(crate) fn errors_t(raw: &[u8; T_ERRORS_LEN]) -> [LayerErrors; 3] {
     core::array::from_fn(|layer| LayerErrors {
         errors: be24(&raw[3 * layer..]),
@@ -349,13 +339,12 @@ pub(crate) fn errors_t(raw: &[u8; T_ERRORS_LEN]) -> [LayerErrors; 3] {
 /// Error statistics of the high and low layer of an ISDB-S core, from the burst at
 /// [`REG_S_ERRORS`]: per layer a 24-bit big-endian error count and a 16-bit big-endian
 /// measurement length, high layer first. The length reads 49152 and a measurement takes about
-/// 1.7 s (measured on the card). The third entry, for which the core has no layer, is zero.
+/// 1.7 s. The third entry, for which the core has no layer, is zero.
 ///
 /// Unlike an ISDB-T core's, this count is not of lost packets: it includes errors the decoder
-/// corrects. It read up to 1319 on a transponder received at 9 dB while 15 s of its stream had
-/// no continuity error, 0 on one received at 16 dB, and 49152 of 49152 on one that cannot be
-/// decoded (measured on the card). It tells how close the reception is to losing packets, not
-/// that it does.
+/// corrects. It read up to 1319 on a transponder received at 9 dB while 15 s of its stream had no
+/// continuity error, 0 on one received at 16 dB, and 49152 of 49152 on one that cannot be decoded.
+/// It tells how close the reception is to losing packets, not that it does.
 pub(crate) fn errors_s(raw: &[u8; S_ERRORS_LEN]) -> [LayerErrors; 3] {
     let layer = |b: &[u8]| LayerErrors {
         errors: be24(b),
@@ -410,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn tune_sequences_are_the_revealed_ones() {
+    fn tune_sequences_write_the_expected_registers() {
         assert_eq!(
             PRE_TUNE_T,
             [
@@ -473,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn status_s_follows_mainline() {
+    fn status_s_decodes_the_status_bits() {
         // 0xC3 bit 7: under the minimum level, whatever the other bits say.
         assert_eq!(status_s(0x80, 0x03), 0);
         assert_eq!(status_s(0xFF, 0x03), 0);

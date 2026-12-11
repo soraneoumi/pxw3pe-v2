@@ -83,9 +83,9 @@ const TDA_ADDR: u8 = 0xA8;
 const NMI_ADDR: u8 = 0xCE;
 
 /// Wait between the tuner programming and the post-tune writes that start the demodulator's
-/// acquisition. The reference waits 250 ms; on the card 100, 50 and 10 ms gave the same C/N, and
-/// the lock came that much sooner, so 100 ms is used: the tuner is already locked (VCO calibration,
-/// PLL check) when the wait starts.
+/// acquisition. 100, 50 and 10 ms give the same C/N as 250 ms, and the lock comes that much sooner,
+/// so 100 ms is used: the tuner is already locked (VCO calibration, PLL check) when the wait
+/// starts.
 const SETTLE_MS: u32 = 100;
 
 /// Lowest ISDB-S intermediate frequency the adapter accepts, in kHz. The tuner takes a wider range

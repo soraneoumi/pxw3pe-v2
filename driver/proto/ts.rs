@@ -105,13 +105,13 @@ pub(crate) const SYNC_SAMPLE: usize = 8;
 /// Misaligned data starts a "packet" with a tag byte by chance, about four times in 256 (4.9
 /// packets of the shortest transfer), so one or a few tagged packets prove nothing. The opposite
 /// rule, any untagged packet means lost sync, is too strict: a demodulator core that restarts can
-/// send an untagged packet (measured), the bridge's treatment of other first bytes is only
-/// inferred, and an occasional untagged packet must not restart the stream. Half separates the two
-/// cases by a wide margin once there are enough packets: eight misaligned ones pass with a chance
-/// of about 4e-6, eight aligned ones with one or two untagged among them always do. Fewer cannot be
-/// told apart; the stream delivers a transfer's start early in pieces that can be that short, and
-/// judges each piece together with the pieces of the same transfer before it, so a whole transfer
-/// is always judged.
+/// send an untagged packet, the bridge's treatment of other first bytes is only inferred, and an
+/// occasional untagged packet must not restart the stream. Half separates the two cases by a wide
+/// margin once there are enough packets: eight misaligned ones pass with a chance of about 4e-6,
+/// eight aligned ones with one or two untagged among them always do. Fewer cannot be told apart;
+/// the stream delivers a transfer's start early in pieces that can be that short, and judges each
+/// piece together with the pieces of the same transfer before it, so a whole transfer is always
+/// judged.
 pub(crate) fn in_sync(tagged: usize, packets: usize) -> bool {
     packets < SYNC_SAMPLE || tagged * 2 >= packets
 }
@@ -216,14 +216,14 @@ impl Scheme {
 /// so the value is arbitrary; this one is readable in a register dump.
 pub(crate) const SEED: [u8; 16] = *b"pxw3pe V2.0 seed";
 
-/// Fixed bytes of the 14-byte mask of KeyTransfer1 (revealed); bytes 4 and 10 are the parity bits
-/// of the two seed halves.
+/// Fixed bytes of the 14-byte mask of KeyTransfer1; bytes 4 and 10 are the parity bits of the two
+/// seed halves.
 const KT1_MASK: [u8; 14] = [
     0x60, 0x57, 0x79, 0x88, 0x00, 0x00, 0x02, 0x6F, 0x67, 0x40, 0x00, 0x00, 0xFA, 0xCD,
 ];
 
-/// Byte permutation of KeyTransfer2 and the mask constant of its byte 6 (revealed). Its other
-/// constant does not enter the XOR seed.
+/// Byte permutation of KeyTransfer2 and the mask constant of its byte 6. Its other constant does
+/// not enter the XOR seed.
 const KT2_PERMUTATION: [u8; 14] = [
     0x0B, 0x02, 0x01, 0x0D, 0x04, 0x07, 0x06, 0x05, 0x00, 0x0A, 0x03, 0x0C, 0x09, 0x08,
 ];
@@ -294,7 +294,7 @@ pub(crate) fn xor_seed(seed: &[u8; 16]) -> [u8; 4] {
     key_transfer2(seed, &key_transfer1(seed))
 }
 
-/// Order in which the XOR seed bytes form the 8-byte mask (the revealed order).
+/// Order in which the XOR seed bytes form the 8-byte mask.
 const MASK_ORDER: [usize; 8] = [0, 0, 3, 1, 0, 2, 1, 2];
 
 /// Removes the per-packet scrambling. The 4-byte header is never scrambled; the whole 184-byte
@@ -615,7 +615,7 @@ mod tests {
         assert_eq!(pid(&p), 0x0111);
     }
 
-    /// Values computed with an independent derivation of the chip's key schedule (revealed).
+    /// Values computed with an independent derivation of the chip's key schedule.
     #[test]
     fn key_transfer_matches_the_verified_derivation() {
         let cases: [([u8; 16], [u8; 14], [u8; 4]); 3] = [

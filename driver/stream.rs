@@ -8,13 +8,13 @@
 //! buffer out, re-arms the channel, and routes, descrambles and delivers the packets.
 //!
 //! The bridge has no input buffer worth the name: once a channel has completed, the other one
-//! fills, and when that one completes too before the first is re-armed, packets are lost. The
-//! slack is therefore one transfer, and the transfer length is chosen so that it lasts
-//! [`TARGET_US`] at the rate the port is seeing (`next_length`). On an idle recording server
-//! the interrupt thread was measured to run up to 17 ms after its interrupt, behind kernel work
-//! that is not preempted (display connector polling, for one); 58 KB transfers lose packets
-//! then. A port too slow to fill even the shortest transfer within [`TARGET_US`] has its packets
-//! delivered while the transfer fills, by the stream's periodic poll (`platform::Poll`).
+//! fills, and when that one completes too before the first is re-armed, packets are lost. The slack
+//! is therefore one transfer, and the transfer length is chosen so that it lasts [`TARGET_US`] at
+//! the rate the port is seeing (`next_length`). On an idle recording server the interrupt thread
+//! can run up to 17 ms after its interrupt, behind kernel work that is not preempted (display
+//! connector polling, for one); 58 KB transfers lose packets then. A port too slow to fill even the
+//! shortest transfer within [`TARGET_US`] has its packets delivered while the transfer fills, by
+//! the stream's periodic poll (`platform::Poll`).
 //!
 //! Every loss is logged by the poll, in episodes (`episodes::Source`), so that a persistent fault
 //! does not flood the log: input overflows, which the bridge reports with an interrupt of its own;
@@ -54,9 +54,9 @@ const IRQ_DISABLE: usize = 0x818;
 const IRQ_ENABLE: usize = 0x81C;
 
 /// Interrupt bit of an input overflow (DATA_BUF_OVERFLOW_INT): the bridge raises it when packets
-/// arrive that neither channel of a running port can take, that is, when packets are lost. Measured
-/// on the card: never raised idle or while the DMA keeps up, and raised once or twice per episode
-/// of input lost on purpose. It is not tied to a port, so it is enabled while any port runs.
+/// arrive that neither channel of a running port can take, that is, when packets are lost. It is
+/// never raised idle or while the DMA keeps up, and raised once or twice per episode of input lost
+/// on purpose. It is not tied to a port, so it is enabled while any port runs.
 const IRQ_OVERFLOW: u32 = 1 << 8;
 
 /// Period of the stream's poll, in milliseconds: packets of a slow port wait at most about
@@ -64,20 +64,20 @@ const IRQ_OVERFLOW: u32 = 1 << 8;
 pub(crate) const POLL_MS: u32 = 50;
 
 /// Channel control: transfer length in bits 21:0, TLP transfer unit 7 (188 bytes) in bits 24:22,
-/// TLP TD in bit 28; with the length 0xE520 the value is 0x11C0E520 (the revealed value). The
-/// length may differ from one arming to the next (measured).
+/// TLP TD in bit 28; with the length 0xE520 the value is 0x11C0E520. The length may differ from one
+/// arming to the next.
 const fn control(length: usize) -> u32 {
     0x11C0_0000 | length as u32
 }
 const TRANSFERRED_MASK: u32 = 0x3F_FFFF;
 
-/// Shortest transfer, in bytes: 312 packets (revealed), used for the first transfers after a start,
-/// when the rate is not known yet, and on a port that carries little.
+/// Shortest transfer, in bytes: 312 packets, used for the first transfers after a start, when the
+/// rate is not known yet, and on a port that carries little.
 const MIN_TRANSFER: usize = 312 * ts::PACKET;
 
 /// Shortest transfer the interrupt thread may lose when it runs late, in microseconds, and the
-/// delay the packets of a slow port see at most. 100 ms covers the latencies measured on the
-/// card's host several times over.
+/// delay the packets of a slow port see at most. 100 ms covers the interrupt thread's latencies
+/// several times over.
 const TARGET_US: u64 = 100_000;
 
 /// How long after a demodulator core of a port was woken, tuned or put to sleep untagged packets
@@ -88,15 +88,15 @@ const TARGET_US: u64 = 100_000;
 const UNTAGGED_AFTER_TUNE_US: u64 = 2_000_000;
 
 /// Limit on the time the CPUs may take to leave an idle state while a port's DMA runs, in
-/// microseconds (the kernel's CPU latency QoS). The bridge keeps no packet in reserve: a DMA
-/// write that waits for the memory path to wake from a deep idle state loses the packet that
-/// arrives meanwhile, and the four tuners of a port can deliver one every 19 µs. On the card's
-/// host (Core i3-9100) only the states that wake within this limit lose nothing: with its 70 µs
-/// state allowed a few packets a minute were lost, with deeper ones hundreds a second whenever
-/// the machine was otherwise idle.
+/// microseconds (the kernel's CPU latency QoS). The bridge keeps no packet in reserve: a DMA write
+/// that waits for the memory path to wake from a deep idle state loses the packet that arrives
+/// meanwhile, and the four tuners of a port can deliver one every 19 µs. On a Core i3-9100 host
+/// only the states that wake within this limit lose nothing: with its 70 µs state allowed a few
+/// packets a minute were lost, with deeper ones hundreds a second whenever the machine was
+/// otherwise idle.
 const IDLE_EXIT_LATENCY_US: u32 = 20;
 
-/// Time a port is given to settle after its DMA is stopped (revealed).
+/// Time a port is given to settle after its DMA is stopped.
 const STOP_SETTLE_MS: i64 = 100;
 
 /// Polling period while waiting for the channels of a port to stop.
@@ -176,7 +176,7 @@ impl Layout {
 /// Management register bits of channel `ch`: enable (bit 0), transfer start (bit 1), the 2-bit
 /// state field (bits 3:2, 1 while the channel is transferring) and the completion field (bits 5:4,
 /// [`COMPLETED`], 2 = cancelled, 3 = ended by the latency timer, [`LATENCY_TIMERS`]). Channel 1
-/// uses the same layout 16 bits up; its state field was seen at bits 19:18 on the card.
+/// uses the same layout 16 bits up; its state field is at bits 19:18.
 const fn enable_bit(ch: usize) -> u32 {
     1 << (16 * ch)
 }
@@ -195,22 +195,21 @@ const COMPLETED: u32 = 1;
 
 /// The latency timer fields of MANAGEMENT (bits 15:8 of channel 0, 31:24 of channel 1). With a
 /// value N other than 0, the bridge ends a transfer that has taken data but is not full N times
-/// about 8.4 ms after it began to fill, with completion field 3 (measured on the card). Such a
-/// transfer usually ends between packets, but under load it can end at a 1 KiB boundary inside a
-/// packet, and the rest of that packet is lost: the next transfer starts with a whole packet.
-/// With 0 the timer is off and a transfer only ends full, so every start clears both fields: they
-/// survive driver loads (a value written by a test stayed for days), and a stale one made the
-/// port of a weak channel deliver nothing, every transfer ending early and being taken for a
-/// failure.
+/// about 8.4 ms after it began to fill, with completion field 3. Such a transfer usually ends
+/// between packets, but under load it can end at a 1 KiB boundary inside a packet, and the rest of
+/// that packet is lost: the next transfer starts with a whole packet. With 0 the timer is off and a
+/// transfer only ends full, so every start clears both fields: they survive driver loads (a value
+/// written by a test stayed for days), and a stale one made the port of a weak channel deliver
+/// nothing, every transfer ending early and being taken for a failure.
 const LATENCY_TIMERS: u32 = 0xFF00_FF00;
 
 /// Clears the run and enable bits of both channels of a port, whatever state they are in: the
 /// stopping only channel 0, and only when its state field reads 1, would leave the waiting
 /// ping-pong channel, which need not be in that state, to start again at its turn.
 ///
-/// The status fields are not write-1-to-clear (measured), so writing the register back as read
-/// leaves them alone; it is still read immediately before the write to keep the window in which
-/// the hardware can change the start bits short.
+/// The status fields are not write-1-to-clear, so writing the register back as read leaves them
+/// alone; it is still read immediately before the write to keep the window in which the hardware
+/// can change the start bits short.
 fn halt_channels(board: &Board, regs: &PortRegs) -> Option<()> {
     let m = board.read32(regs.management)?;
     let off = run_bit(0) | enable_bit(0) | run_bit(1) | enable_bit(1);
@@ -411,7 +410,7 @@ impl PortState {
 #[pin_data]
 pub(crate) struct Stream {
     board: Arc<Board>,
-    /// Four transfer buffers: port A channel 0/1, then port B channel 0/1 (the revealed layout).
+    /// Four transfer buffers: port A channel 0/1, then port B channel 0/1.
     dma: DmaBuffers,
     #[pin]
     port_a: Mutex<PortState>,
@@ -420,9 +419,8 @@ pub(crate) struct Stream {
     routing: Routing,
     /// Status bits taken by the hard handler and not yet processed by the thread.
     pending: AtomicU32,
-    /// Status bits of the channels whose interrupts are enabled, which the hard handler may
-    /// claim. The hardware is not relied on to keep masked completions out of the status
-    /// register (on the card it did).
+    /// Status bits of the channels whose interrupts are enabled, which the hard handler may claim.
+    /// The hardware is not relied on to keep masked completions out of the status register.
     armed: AtomicU32,
     /// Makes the hard handler's claim (status read, `armed`, clear, publication to `pending`)
     /// one step with respect to a port's arming and disarming, which change the status register,
@@ -666,7 +664,7 @@ impl Stream {
             self.armed.fetch_or(bits, Ordering::Release);
             self.write(bits, IRQ_ENABLE)
         })?;
-        // After a start the hardware fills channel 0 first, then alternates (measured).
+        // After a start the hardware fills channel 0 first, then alternates.
         st.next = 0;
         st.delivered = 0;
         st.delivered_tagged = 0;
@@ -1003,15 +1001,14 @@ impl ThreadedHandler for Stream {
 
 impl Stream {
     /// Delivers what the channel now filling has taken so far, once it has been filling for
-    /// [`TARGET_US`]: a port slower than one shortest transfer per `TARGET_US` would otherwise
-    /// hold its packets until the transfer is full (1.5 s for a partial-reception layer alone,
-    /// measured). The completion delivers the rest. Shorter transfers would deliver as early, but
-    /// they leave less slack when the port's rate rises at once, as when another tuner locks,
-    /// and the slack is what keeps packets from being lost.
+    /// [`TARGET_US`]: a port slower than one shortest transfer per `TARGET_US` would otherwise hold
+    /// its packets until the transfer is full (1.5 s for a partial-reception layer alone). The
+    /// completion delivers the rest. Shorter transfers would deliver as early, but they leave less
+    /// slack when the port's rate rises at once, as when another tuner locks, and the slack is what
+    /// keeps packets from being lost.
     ///
     /// TRANS_STATE grows while a transfer runs, always by whole packets, and the bytes below it
-    /// are in memory when it is read (measured on the card, also with the buffer cleared before
-    /// every arming, to show bytes read before the device wrote them).
+    /// are in memory when it is read.
     fn deliver_filling(&self, port: Port) -> Result {
         let mut guard = self.state(port).lock();
         let st = &mut *guard;

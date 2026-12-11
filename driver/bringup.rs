@@ -2,8 +2,8 @@
 
 //! Bridge and chip bring-up, LNB supply and power-down.
 //!
-//! The register values are revealed truth; the order differs where the order they come in was
-//! self-contradictory, as noted at each step.
+//! Where the order of a register sequence is self-contradictory, the writes are reordered, as noted
+//! at each step.
 
 use crate::{
     hw::{Board, sleep_ms},
@@ -14,13 +14,11 @@ use crate::{
 };
 use kernel::prelude::*;
 
-/// Address of the ASIE5606 GPIO and status registers (reset lines, LNB supply). It is fixed
-/// (`TLIB_SetGPIO_ASIE5606B5`, the LNB monitor) and independent of where the scrambler function
-/// answered (as revealed).
+/// Address of the ASIE5606 GPIO and status registers (reset lines, LNB supply). It is fixed and
+/// independent of where the scrambler function answered.
 const CONTROL_ADDR: u8 = 0x4A;
 
-/// Scrambler addresses probed before a reset, and after one, in this order (as revealed in
-/// `bBCardInit`).
+/// Scrambler addresses probed before a reset, and after one, in this order.
 const SCRAMBLER_ADDRS: [u8; 2] = [0x5A, 0x4A];
 const SCRAMBLER_ADDRS_AFTER_RESET: [u8; 2] = [0x5C, 0x4C];
 
@@ -44,7 +42,7 @@ const STATUS_LNB_GOOD: u8 = 0x01;
 const POWER_STEP_MS: u32 = 100;
 
 /// Register 0x05 bits: TS clock inversion at the scrambler input (set by the bridge's PCIe
-/// initialisation, as revealed), and "key set".
+/// initialisation), and "key set".
 const TS_CLK_INV_IN: u8 = 0x20;
 const KEY_SET: u8 = 0x80;
 
@@ -74,18 +72,19 @@ pub(crate) fn mask_interrupts(board: &Board) -> Result {
     write(board, stale, IRQ_CLEAR)
 }
 
-/// `Hardware_Init` and `RegisterInitialize`. Runs before anything else uses the GPIO registers.
+/// Initialises the bridge registers. Runs before anything else uses the GPIO registers.
 /// Register names: 0x880 is the port mode multiplexer (bits 2:0 and 5:3 = port A and B mode, 0 =
 /// plain DTV; bits 6 and 7 = the ports' AES enables), 0x900/0x904 are the infrared receiver's
 /// control and counters, 0xA00/0xB40 the TS control of port A/B, 0x888 the peripheral control and
 /// 0x88C/0x890/0x894 the three GPIO registers.
 pub(crate) fn init_bridge(board: &Board) -> Result {
     let v = board.read32(0x880).ok_or(ENODEV)?;
-    // The AES enables are kept here and the register is overwritten 22 ms later anyway (as
-    // revealed); both writes are kept since what the intermediate state does is unknown.
+    // The AES enables are kept here, and the register gets its final value 22 ms later. This
+    // write also clears bit 16, which takes the control chip off the I2C bus and resets it when
+    // held for a second; the power-up sequence follows, so a reset here costs nothing.
     write(board, v & 0xC0, 0x880)?;
-    // The infrared receiver set-up, as revealed; the board has no receiver, and the writes are kept
-    // because their absence has not been tried on a card.
+    // The infrared receiver set-up; the board has no receiver, and the writes are kept because
+    // their absence has not been tried.
     write(board, 0x0032_00C8, 0x904)?;
     sleep_ms(2);
     write(board, 0x90, 0x900)?;
@@ -96,10 +95,10 @@ pub(crate) fn init_bridge(board: &Board) -> Result {
         (0xB40, 0x80),
         (0x888, 0),
         // Writing 0x894 = 0xCF and 0x890 = 0x1004 here and correcting them right after with
-        // `Set_GPIO(0x08, 0xFF)`, `Set_GPIO_Ex(0, 2)` and `Set_GPIO_Ex(1, 1)` would briefly release
+        // `set_gpio(0x08, 0xFF)`, `set_gpio_ex(0, 2)` and `set_gpio_ex(1, 1)` would briefly release
         // the demodulator reset, so the final values are written directly: GPIO3 high and the other
         // virtual GPIOs low; GPIO0 low (reset asserted), GPIOEx0 high (chip power off), GPIOEx1
-        // low, and bit 12 set (as revealed).
+        // low, and bit 12 set.
         (0x894, 0x08),
         (0x88C, 0x8000),
         (0x890, 0x1008),
@@ -112,8 +111,8 @@ pub(crate) fn init_bridge(board: &Board) -> Result {
 }
 
 /// Checks that the I2C engine answers at the ASV5220's register map, with a read of the EEPROM at
-/// 0xA0 (the revealed probe). A NACK proves the engine is there as well as an ACK does, so taking
-/// it as "wrong map" is a pitfall; only a timeout fails. The probe never pulses the engine reset.
+/// 0xA0. A NACK proves the engine is there as well as an ACK does, so taking it as "wrong map" is a
+/// pitfall; only a timeout fails. The probe never pulses the engine reset.
 ///
 /// An alternate map (I2C at 0xA80, DMA at 0xD00/0xD40) exists for the same bridge. In the
 /// bridge's register layout those are the AES block and the DMA ports C and D, whose completion
@@ -132,7 +131,7 @@ pub(crate) fn probe_i2c_engine(board: &Board) -> Result {
 /// Powers the chips behind the bridge and takes them out of reset: GPIO0 = 1, 0, 1; GPIOEx0 = 1, 0
 /// (the power switch of demodulator and tuners); register 0x0B bit 1 (the demodulator reset, which
 /// it needs after power-up to reach its reset state) and then bit 2 (no effect on this board) of
-/// the ASIE5606 each = 1, 0, 1; every step is given 100 ms (the revealed timing).
+/// the ASIE5606 each = 1, 0, 1; every step is given 100 ms.
 ///
 /// Register 0x0B is written with the other bits kept, in one bus hold, so the LNB supply bit is
 /// not disturbed; its state at power-up is unknown, which is why probe switches it off afterwards.
@@ -202,7 +201,7 @@ fn supported_at(board: &Board, addrs: [u8; 2]) -> Option<u8> {
     None
 }
 
-/// Finds the scrambler function of the ASIE5606 and checks its version (`bBCardInit`).
+/// Finds the scrambler function of the ASIE5606 and checks its version.
 ///
 /// Only the XOR-only version 0x11 is accepted. Accepting any version up to 0x11 after the reset is
 /// a pitfall, as is rejecting a supported version at the first address, which sends a chip of that
@@ -211,8 +210,8 @@ pub(crate) fn find_scrambler(board: &Board) -> Result<u8> {
     if let Some(addr) = supported_at(board, SCRAMBLER_ADDRS) {
         return Ok(addr);
     }
-    // Nothing usable answered: reset the chip on GPIO7 (as revealed), then look at the addresses it
-    // uses after a reset.
+    // Nothing usable answered: reset the chip on GPIO7, then look at the addresses it uses after a
+    // reset.
     for (v, ms) in [(0x80, 25), (0x00, 25), (0x80, 50)] {
         present(board.set_gpio(v, 0x80))?;
         sleep_ms(ms);
@@ -237,7 +236,7 @@ pub(crate) fn load_seed(board: &Board, addr: u8) -> Result {
         .map_err(bus_error)
 }
 
-/// `DTV_UnInit` and `bBCardUninit`: closes the scrambler.
+/// Closes the scrambler.
 /// Every write is attempted whatever happens to the ones before.
 pub(crate) fn shutdown_control_chip(board: &Board, addr: u8) {
     let mut bus = board.bus();

@@ -2,21 +2,19 @@
 
 //! I2C master engine of the ASV5220 bridge (bus A, BAR0 0x940.., see [`MAP`]).
 //!
-//! The register protocol is the revealed one: clear CTL_STATUS, write ADDR, fill the TX FIFO, start
-//! with a 16-bit write of `len << 8 | cmd` to CTL_STATUS, feed or drain the FIFO while the engine
-//! runs, and finish on the done bit. Around that protocol the engine is robust: the FIFOs are reset
-//! before a write that finds either of them dirty and before a read that finds the RX FIFO dirty
-//! (such a read is not refused), and after every failed transaction, so a NACK cannot poison later
-//! transfers; every wait is measured on a monotonic clock and bounded; the TX FIFO is refilled as
-//! soon as it reports space instead of after a fixed delay; and an empty payload never pushes a
-//! dword.
+//! The register protocol: clear CTL_STATUS, write ADDR, fill the TX FIFO, start with a 16-bit write
+//! of `len << 8 | cmd` to CTL_STATUS, feed or drain the FIFO while the engine runs, and finish on
+//! the done bit. Around that protocol the engine is robust: the FIFOs are reset before a write that
+//! finds either of them dirty and before a read that finds the RX FIFO dirty (such a read is not
+//! refused), and after every failed transaction, so a NACK cannot poison later transfers; every
+//! wait is measured on a monotonic clock and bounded; the TX FIFO is refilled as soon as it reports
+//! space instead of after a fixed delay; and an empty payload never pushes a dword.
 //!
 //! A read does not reset on TX residue. The last dword of a write is zero padded, and whether the
 //! engine discards the padding once it has sent `len` bytes is unknown; a read often continues a
 //! write without STOP with the bus held open (gateway reads), and a reset there would break the
 //! sequence. The residue cannot reach the wire during a read, which sends nothing from the FIFO,
-//! and the next write clears it, which is the state space the hardware is known to work in (as
-//! revealed).
+//! and the next write clears it, which is the state space the hardware is known to work in.
 
 /// Register access needed by the engine.
 pub(crate) trait Regs {
@@ -124,8 +122,8 @@ const FIFO_BYTES: usize = 16;
 const FIFO_FIELD_MASK: u32 = 0x1F;
 const FIFO_RX_SHIFT: u32 = 8;
 
-/// FIFO writes are spaced by this much (the revealed spacing); the hardware's real need is unknown,
-/// so every dword push keeps the spacing.
+/// FIFO writes are spaced by this much; the hardware's real need is unknown, so every dword push
+/// keeps the spacing.
 const PUSH_SPACING_US: u32 = 50;
 
 /// Polling period while waiting for the engine. A 16-byte FIFO holds more than a millisecond of

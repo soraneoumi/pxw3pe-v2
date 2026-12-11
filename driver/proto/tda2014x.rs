@@ -3,11 +3,10 @@
 //! NXP TDA2014x (TDA20142) satellite tuner, as fitted behind the satellite cores of the PX-W3PE
 //! V2.0: initialisation and tuning over single-register reads and writes.
 //!
-//! The register sequences are the revealed ones.
 //! The tuner is always driven with the one parameter set the board uses (symbol rate 28 860 kBd,
 //! roll-off index 2, LPF offset 5 000 kHz) and the chosen gains, so the low-pass filter and gain
-//! registers are constants. The known pitfalls of the sequences are avoided here, and each is
-//! marked where it matters.
+//! registers are constants. The known pitfalls of the register sequences are avoided here, and each
+//! is marked where it matters.
 //!
 //! Read-modify-write registers keep the bits the sequences do not name: their values after reset
 //! are only known to the card, so each one is read through the bus and written back once.
@@ -62,8 +61,8 @@ const IF_MAX_KHZ: u32 = 3_000_000;
 /// Interval between two reads of a calibration done bit.
 ///
 /// Reading the bit two or three times back to back spans a few gateway transactions and so a few
-/// milliseconds of bus time at most. The revealed sequences give no calibration time; 1 ms steps
-/// and a 20 ms limit are used. 1 ms is the finest step `sleep_ms` offers.
+/// milliseconds of bus time at most. The calibration time is not known; 1 ms steps and a 20 ms
+/// limit are used. 1 ms is the finest step `sleep_ms` offers.
 const CAL_POLL_MS: u32 = 1;
 
 /// Time after which a calibration that has not reported completion is a failure.
@@ -91,11 +90,11 @@ const LPF_0A_CODE: u8 = 0x0A;
 const LPF_0B_CODE: u8 = 0x7C;
 
 /// The LNA code, the one gain that is not a constant: the frontend compares the two values on the
-/// first lock of each tuner and keeps the better one. Code 4
-/// (`Least`, register 0x06 bits 0x01, the one code with bit 7 clear) is the least gain and the
-/// better choice on a strong input; code 0 (`Full`, 0x80) is the reference's value. Codes 1 to 3
-/// lie between the two and measured worse than either. The chip's own level
-/// word cannot make the choice: it is saturated at the inputs where the choice matters.
+/// first lock of each tuner and keeps the better one. Code 4 (`Least`, register 0x06 bits 0x01, the
+/// one code with bit 7 clear) is the least gain and the better choice on a strong input; code 0
+/// (`Full`, 0x80) is the default code. Codes 1 to 3 lie between the two and did worse than either.
+/// The chip's own level word cannot make the choice: it is saturated at the inputs where the choice
+/// matters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lna {
     Least,
@@ -143,11 +142,11 @@ enum Init {
     Update(u8, u8, u8),
 }
 
-/// Register initialisation, in the revealed order.
+/// Register initialisation, in order.
 ///
-/// The update of 0x1B also clears bit 0, which the revealed `R & 0x7F` keeps: the PLL ratio limits
+/// The update of 0x1B also clears bit 0, which a plain `R & 0x7F` would keep: the PLL ratio limits
 /// this module uses are those of 0x1B[0] = 0 ([`RATIO_MIN_N10`]), so the bit is set to match them
-/// instead of relying on its reset value (0 on the card). Sleep and wake keep it.
+/// instead of relying on its reset value (0). Sleep and wake keep it.
 const INIT: [Init; 21] = [
     Init::Update(0x02, 0xFF, 0x81),
     Init::Update(0x06, 0x46, 0x39),
@@ -245,7 +244,7 @@ pub(crate) fn init<B: TdaBus>(bus: &mut B) -> Result<(), TdaError<B::Error>> {
 
 /// Stops the tuner by switching its PLL off: the power bits of the PLL power-on, in the reverse
 /// order. No standby sequence is known for the TDA2014x; without the PLL the tuner has no local
-/// oscillator and delivers nothing (measured on the card).
+/// oscillator and delivers nothing.
 ///
 /// The RF input stage stays on: bits 7 and 0 of register 0x02, which `init` sets, would stop the
 /// tuner too, but switching them changes what the antenna input sees. BS and UHF often share one
@@ -356,7 +355,7 @@ const fn ratio_n10(res_lsb: u64) -> u64 {
 /// Picks the reference ratio that brings `10 * N` into [`RATIO_MIN_N10`]..=[`RATIO_MAX_N10`];
 /// `None` if none does.
 ///
-/// The revealed selection tries R/P = 1/2 first and falls back to 1/4 and 3/4 when that is above
+/// A complete selection would try R/P = 1/2 first and fall back to 1/4 and 3/4 when that is above
 /// the upper limit. That needs `n10 > 5020`, i.e. a frequency far above [`IF_MAX_KHZ`]
 /// (`n10 <= 4444` there), so the case cannot occur and is left out: it would end in the range
 /// check below.
@@ -420,9 +419,9 @@ fn plan(if_khz: u32) -> Option<Plan> {
 
 /// Programs the PLL.
 fn program_pll<B: TdaBus>(bus: &mut B, plan: &Plan) -> Result<(), B::Error> {
-    // The revealed sequence reads 0x22 and 0x23 first and ignores both values, since 0x22 is
-    // written whole and 0x23 is read again; only 0x25[3], which is saved and written back after
-    // 0x23, is kept. Not checking the result of this step would be a mistake; it is checked here.
+    // 0x22 and 0x23 are not read first, since 0x22 is written whole and 0x23 is read again; only
+    // 0x25 is read first, for bit 3, which is saved and written back after 0x23. Not checking the
+    // result of this step would be a mistake; it is checked here.
     let r25 = bus.read(0x25)?;
     bus.write(0x22, plan.lo.reg22)?;
     update(bus, 0x23, 0x53, plan.lo.reg23_or)?;
@@ -467,7 +466,7 @@ fn set_lpf<B: TdaBus>(bus: &mut B) -> Result<(), B::Error> {
     update(bus, 0x0B, 0x01, LPF_0B_CODE << 1)
 }
 
-/// The chosen gains, written with the revealed register logic.
+/// Writes the chosen gains.
 fn set_gains<B: TdaBus>(bus: &mut B, lna: Lna) -> Result<(), B::Error> {
     // 0x07 is read before 0x06[6] is written, and written after.
     let r07 = bus.read(0x07)?;
@@ -486,8 +485,7 @@ pub(crate) fn set_lna<B: TdaBus>(bus: &mut B, lna: Lna) -> Result<(), B::Error> 
 }
 
 /// Tunes to the intermediate frequency `if_khz` with LNA code `lna`: PLL, VCO calibration, low-pass
-/// filter and gains, in the revealed order, each stage only after the previous one
-/// succeeded.
+/// filter and gains, in this order, each stage only after the previous one succeeded.
 ///
 /// `init` must have run before: the PLL setting assumes 0x21[6] is set. A frequency outside
 /// [`IF_MIN_KHZ`]..=[`IF_MAX_KHZ`] fails before the first bus access.

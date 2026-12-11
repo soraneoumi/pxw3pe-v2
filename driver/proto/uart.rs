@@ -2,12 +2,11 @@
 
 //! Smart-card UART of the ASV5220 bridge (BAR0 0x884, 0x890 and 0xC80..0xC9C).
 //!
-//! The register values and their order are revealed truth. The timing is not counted in polling
-//! loops, whose duration depends on the kernel's HZ or on the scheduler: every wait here is
-//! measured on a monotonic clock against limits taken from ISO/IEC 7816-3 and the ATR, every wait
-//! is bounded, and card removal is checked on each polling step and each time characters are taken
-//! from the FIFO. Waiting also ends as soon as [`Bus::check_abort`] says the operation must not go
-//! on.
+//! The timing is not counted in polling loops, whose duration depends on the kernel's HZ or on the
+//! scheduler: every wait here is measured on a monotonic clock against limits taken from ISO/IEC
+//! 7816-3 and the ATR, every wait is bounded, and card removal is checked on each polling step and
+//! each time characters are taken from the FIFO. Waiting also ends as soon as [`Bus::check_abort`]
+//! says the operation must not go on.
 
 use super::atr::{self, Atr, AtrError, Scan, T1Params};
 use super::t1::{RecvError, Transport};
@@ -33,8 +32,8 @@ const RX_POP: usize = 0xC9C;
 /// Transmit FIFO fill level up to which another 32-bit word may be pushed.
 const TX_PUSH_LEVEL: u32 = 0x1C;
 
-/// Register values for the two operating points the hardware is known to work with (revealed). Only
-/// these are known to be correct for the hardware, so only these are used.
+/// Register values for the two operating points the hardware is known to work with. Only these are
+/// known to be correct for the hardware, so only these are used.
 struct OperatingPoint {
     config: u32,
     divisor: u32,
@@ -72,11 +71,11 @@ const BCAS_RATE: OperatingPoint = OperatingPoint {
 };
 
 /// Clock supplied to the card. ARIB STD-B25 4.3.2 requires the first reset at 4 MHz, and the clock
-/// divider is never changed (the upper byte of 0xC84 stays 0x31, as revealed).
+/// divider is never changed (the upper byte of 0xC84 stays 0x31).
 pub(crate) const CARD_CLOCK_HZ: u32 = 4_000_000;
 
-/// Time the reset line is held low. ISO/IEC 7816-3 requires at least 400 clock cycles; this is the
-/// revealed value, which leaves a wide margin.
+/// Time the reset line is held low. ISO/IEC 7816-3 requires at least 400 clock cycles; 50 ms leaves
+/// a wide margin.
 const RESET_HOLD_US: u32 = 50_000;
 
 /// Polling period while waiting for characters. The receive FIFO holds [`RX_FIFO`] characters,
@@ -436,8 +435,8 @@ impl<B: Bus> Transport for Uart<B> {
             return Err(Fault::TxStuck);
         }
         self.bus.write32(0x0000_000F, TX_BYTE_ENABLE)?;
-        // The control register is read back at this point (as revealed); kept so the register
-        // access pattern matches the one the hardware is known to work with.
+        // The control register is read back at this point; kept so the register access pattern
+        // matches the one the hardware is known to work with.
         self.bus.read32(CONTROL)?;
         Ok(())
     }

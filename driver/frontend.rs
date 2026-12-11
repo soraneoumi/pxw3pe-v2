@@ -150,11 +150,11 @@ impl InitError {
 const LNA_LOCK_WAIT_MS: u32 = 600;
 const LNA_LOCK_POLL_MS: u32 = 20;
 /// Time between lock and the first C/N sample: the demodulator's C/N estimate climbs for about
-/// 150 ms after it locks (measured: 15.6 to 16.2 dB in that time, and from 7 dB on a re-lock),
-/// so earlier samples read low, the code measured after a switch most of all.
+/// 150 ms after it locks (15.6 to 16.2 dB in that time, and from 7 dB on a re-lock), so earlier
+/// samples read low, the code measured after a switch most of all.
 const LNA_CN_SETTLE_MS: u32 = 150;
-/// C/N samples averaged per LNA code, and their spacing. The estimate updates about every
-/// 36 ms (measured), so samples closer than that repeat a value.
+/// C/N samples averaged per LNA code, and their spacing. The estimate updates about every 36 ms, so
+/// samples closer than that repeat a value.
 const LNA_CN_SAMPLES: u32 = 3;
 const LNA_CN_GAP_MS: u32 = 40;
 /// How much better, in 0.001 dB, `Lna::Full` has to measure to be chosen over `Lna::Least`:
@@ -164,9 +164,8 @@ const LNA_CN_GAP_MS: u32 = 40;
 const LNA_FULL_MARGIN_MDB: i32 = 300;
 
 /// State of the two satellite tuners beyond the bus. They share one antenna input, so the LNA
-/// choice is one for both, and switching the LNA gain of one tuner takes the other's carrier
-/// away for up to 150 ms (measured on the card), so the comparison only runs while the other
-/// frontend is closed.
+/// choice is one for both, and switching the LNA gain of one tuner takes the other's carrier away
+/// for up to 150 ms, so the comparison only runs while the other frontend is closed.
 struct SatState {
     /// The LNA code in use once a tune has let the two codes be compared (`choose_lna`); `None`
     /// until then, when a tune uses `Lna::Least`. Cleared when the last satellite frontend is
@@ -190,10 +189,10 @@ pub(crate) struct Tuned {
     pub(crate) settle_us: u64,
 }
 
-/// How long after the first lock report the packets are still dropped. The demodulator loses
-/// single packets while it finishes acquiring, for up to 0.6 s after a terrestrial tune, and
-/// for about a second after a change of the satellite LNA gain (measured on the card); the
-/// status poll that sees the lock runs every 200 ms.
+/// How long after the first lock report the packets are still dropped. The demodulator loses single
+/// packets while it finishes acquiring, for up to 0.6 s after a terrestrial tune, and for about a
+/// second after a change of the satellite LNA gain; the status poll that sees the lock runs every
+/// 200 ms.
 const LOCK_SETTLE_US: u64 = 500_000;
 const LOCK_SETTLE_AFTER_GAIN_SWITCH_US: u64 = 1_000_000;
 
@@ -259,7 +258,7 @@ impl Core {
     /// tuner and every step checked. Each core and its tuner are then stopped until the frontend is
     /// opened.
     pub(crate) fn init_chips(&self) -> Result<(), InitError> {
-        // In the order of the cores, as revealed.
+        // In the order of the cores.
         for tuner in [2, 0, 3, 1] {
             let addr = self.routing.demod_addr(tuner);
             let mut hw = self.hw();
@@ -344,11 +343,11 @@ impl Core {
     /// the tune's own lock, then `Full` after a switch; each gets the lock wait and the C/N samples
     /// of the `LNA_*` constants. Returns the choice (`None`, with `Least` back in place, if neither
     /// code locked: the next tune tries again) and whether the chip's gain was switched after the
-    /// last measurement, which costs the demodulator about a second of sporadic packet loss
-    /// (measured). Switching down to `Least` is the slower direction: the demodulator took more
-    /// than the lock wait to lock again on the card, and its first readings after that were far too
-    /// low, which is why `Least` is never measured after a switch. Runs in the DVB frontend thread
-    /// with the core's mutex held, like a tune.
+    /// last measurement, which costs the demodulator about a second of sporadic packet loss.
+    /// Switching down to `Least` is the slower direction: the demodulator takes more than the lock
+    /// wait to lock again, and its first readings after that are far too low, which is why `Least`
+    /// is never measured after a switch. Runs in the DVB frontend thread with the core's mutex
+    /// held, like a tune.
     fn choose_lna(
         &self,
         tuner: usize,
@@ -581,7 +580,7 @@ impl Tuner {
         })
     }
 
-    /// Adapter description; the frequency limits are those of the channel tables, as revealed.
+    /// Adapter description; the frequency limits are those of the channel tables.
     pub(crate) fn info(index: usize) -> dvb::Info {
         const NAMES: [&kernel::str::CStr; 4] = [
             kernel::c_str!("PX-W3PE V2 ISDB-S 0"),
