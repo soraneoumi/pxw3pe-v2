@@ -43,11 +43,11 @@ sudo depmod -a
 Copy only the sources, not build output, into the DKMS source directory:
 
 ```sh
-sudo mkdir -p /usr/src/pxw3pe-0.1.2
+sudo mkdir -p /usr/src/pxw3pe-0.1.3
 sudo cp -r dkms.conf Kbuild Makefile *.rs *_glue.[ch] proto uapi \
-    /usr/src/pxw3pe-0.1.2/
-sudo dkms add pxw3pe/0.1.2
-sudo dkms install pxw3pe/0.1.2 -k <kernel release>
+    /usr/src/pxw3pe-0.1.3/
+sudo dkms add pxw3pe/0.1.3
+sudo dkms install pxw3pe/0.1.3 -k <kernel release>
 ```
 
 DKMS builds against `/lib/modules/<kernel release>/build`, so it needs headers with the Rust
@@ -110,7 +110,7 @@ report version 0x11.
   machine. The machine draws a little more power while a tuner streams, and none otherwise.
 - After a tune the packets are dropped until the demodulator has reported lock for 0.5 s, so
   that a recording does not start with the losses of signal acquisition (and of the LNA
-  comparison of a satellite tuner's first tune).
+  comparison of a satellite tune).
 
 ## Kernel log
 
@@ -200,11 +200,13 @@ If the supply cannot be switched off (I2C failure), the driver logs "LNB supply 
 - The driver steers gain in one place only. The terrestrial tuners adjust their gain themselves, in
   two loops inside the chip that follow the signal, and the driver leaves that to them. The
   satellite tuners run with fixed gain values, except for their input LNA, whose two useful
-  settings the driver compares by C/N on the first lock after a satellite frontend was opened
-  while the other one is closed, keeping the better one for both tuners until both frontends are
-  closed; that first tune takes about a second longer. The two tuners share the antenna input, and
-  switching the LNA gain of one takes the other's carrier away for up to 150 ms, so the comparison
-  never runs while the other tuner may be streaming.
+  settings the driver compares by C/N on the signal a tune has locked, keeping the better one;
+  such a tune takes about a second longer. The two tuners form a chain: the second one receives
+  through the loop-through output of the first, behind the first one's LNA. Each therefore has its
+  own best setting, and switching the first one's LNA gain takes the second one's carrier away for
+  up to 160 ms, while switching the second one's reaches nobody else. So the second tuner compares
+  at every tune, and the first one only while the second frontend is closed; with it open, the
+  first tuner keeps the setting it last chose.
 
 ## Card reader
 
