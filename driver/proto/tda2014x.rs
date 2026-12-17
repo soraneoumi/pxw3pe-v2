@@ -90,7 +90,7 @@ const LPF_0A_CODE: u8 = 0x0A;
 const LPF_0B_CODE: u8 = 0x7C;
 
 /// The LNA code, the one gain that is not a constant: the frontend compares the two values on the
-/// first lock of each tuner and keeps the better one. Code 4 (`Least`, register 0x06 bits 0x01, the
+/// signal a tune has locked and keeps the better one. Code 4 (`Least`, register 0x06 bits 0x01, the
 /// one code with bit 7 clear) is the least gain and the better choice on a strong input; code 0
 /// (`Full`, 0x80) is the default code. Codes 1 to 3 lie between the two and did worse than either.
 /// The chip's own level word cannot make the choice: it is saturated at the inputs where the choice
@@ -466,13 +466,15 @@ fn set_lpf<B: TdaBus>(bus: &mut B) -> Result<(), B::Error> {
     update(bus, 0x0B, 0x01, LPF_0B_CODE << 1)
 }
 
-/// Writes the chosen gains.
-fn set_gains<B: TdaBus>(bus: &mut B, lna: Lna) -> Result<(), B::Error> {
+/// Writes the chosen gains; without an LNA code the one in the chip stays as it is.
+fn set_gains<B: TdaBus>(bus: &mut B, lna: Option<Lna>) -> Result<(), B::Error> {
     // 0x07 is read before 0x06[6] is written, and written after.
     let r07 = bus.read(0x07)?;
     update(bus, 0x06, !0x40, 0x00)?;
     bus.write(0x07, (r07 & 0xAC) | GAIN_07_OR)?;
-    update(bus, 0x06, 0x48, lna.reg06_or())?;
+    if let Some(lna) = lna {
+        update(bus, 0x06, 0x48, lna.reg06_or())?;
+    }
     update(bus, 0x09, 0x03, GAIN_09_OR)?;
     update(bus, 0x0A, 0x1F, GAIN_0A_CODE << 5)?;
     update(bus, 0x0C, 0x0F, GAIN_0C_CODE << 4)
@@ -485,14 +487,16 @@ pub(crate) fn set_lna<B: TdaBus>(bus: &mut B, lna: Lna) -> Result<(), B::Error> 
 }
 
 /// Tunes to the intermediate frequency `if_khz` with LNA code `lna`: PLL, VCO calibration, low-pass
-/// filter and gains, in this order, each stage only after the previous one succeeded.
+/// filter and gains, in this order, each stage only after the previous one succeeded. With `lna`
+/// `None` the LNA gain is not touched: the chip keeps the code it holds, and the tuner behind this
+/// one's loop-through output sees no change of level.
 ///
 /// `init` must have run before: the PLL setting assumes 0x21[6] is set. A frequency outside
 /// [`IF_MIN_KHZ`]..=[`IF_MAX_KHZ`] fails before the first bus access.
 pub(crate) fn tune<B: TdaBus>(
     bus: &mut B,
     if_khz: u32,
-    lna: Lna,
+    lna: Option<Lna>,
 ) -> Result<(), TdaError<B::Error>> {
     let plan = plan(if_khz).ok_or(TdaError::Frequency)?;
     program_pll(bus, &plan)?;
@@ -1319,7 +1323,7 @@ mod tests {
             let ch = &row.channel;
             let mut fake = initialised();
             let s = fake.regs;
-            tune(&mut fake, row.if_khz, Lna::Least).unwrap();
+            tune(&mut fake, row.if_khz, Some(Lna::Least)).unwrap();
             let r = fake.regs;
 
             // PLL registers.
@@ -1456,7 +1460,7 @@ mod tests {
     #[test]
     fn set_lna_rewrites_register_06_alone() {
         let mut fake = Fake::new();
-        tune(&mut fake, 1_318_000, Lna::Least).unwrap();
+        tune(&mut fake, 1_318_000, Some(Lna::Least)).unwrap();
         assert_eq!(fake.regs[0x06] & 0xB7, 0x01);
         fake.ops.clear();
         set_lna(&mut fake, Lna::Full).unwrap();
@@ -1467,6 +1471,34 @@ mod tests {
         assert_eq!(fake.regs[0x06] & 0xB7, 0x80);
         set_lna(&mut fake, Lna::Least).unwrap();
         assert_eq!(fake.regs[0x06] & 0xB7, 0x01);
+    }
+
+    #[test]
+    fn tune_without_an_lna_code_leaves_the_chips_code() {
+        for held in [Lna::Least, Lna::Full] {
+            let mut fake = Fake::new();
+            tune(&mut fake, 1_318_000, Some(held)).unwrap();
+            let before = fake.regs[0x06];
+            fake.ops.clear();
+            tune(&mut fake, 1_433_080, None).unwrap();
+            assert_eq!(fake.regs[0x06], before, "{held:?}");
+            // The one write to 0x06 is that of bit 6, with the LNA and loop-through bits as read.
+            let writes: Vec<_> = fake
+                .ops
+                .iter()
+                .filter(|op| matches!(op, W(0x06, _)))
+                .collect();
+            assert_eq!(writes, [&W(0x06, before)], "{held:?}");
+        }
+    }
+
+    #[test]
+    fn tune_without_an_lna_code_after_init_keeps_the_lna_out_of_the_path() {
+        let mut fake = initialised();
+        let lna_bits = fake.regs[0x06] & 0xB7;
+        tune(&mut fake, 1_318_000, None).unwrap();
+        assert_eq!(fake.regs[0x06] & 0xB7, lna_bits);
+        assert_eq!(fake.regs[0x06] & 0x80, 0);
     }
 
     // ---- sequences --------------------------------------------------------------------------
@@ -1519,11 +1551,11 @@ mod tests {
     #[test]
     fn tune_writes_the_expected_values_in_order() {
         let mut fake = initialised();
-        tune(&mut fake, 1_049_480, Lna::Least).unwrap();
+        tune(&mut fake, 1_049_480, Some(Lna::Least)).unwrap();
         assert_eq!(fake.ops, TUNE_BS1_OPS);
 
         fake.ops.clear();
-        tune(&mut fake, 1_733_000, Lna::Least).unwrap();
+        tune(&mut fake, 1_733_000, Some(Lna::Least)).unwrap();
         assert_eq!(fake.ops, TUNE_ND8_OPS);
     }
 
@@ -1534,7 +1566,7 @@ mod tests {
         for f in [0, 1, IF_MIN_KHZ - 1, IF_MAX_KHZ + 1, 10_678_000, u32::MAX] {
             let mut fake = initialised();
             assert_eq!(
-                tune(&mut fake, f, Lna::Least),
+                tune(&mut fake, f, Some(Lna::Least)),
                 Err(TdaError::Frequency),
                 "{f}"
             );
@@ -1546,7 +1578,7 @@ mod tests {
     fn the_range_limits_are_accepted() {
         for f in [IF_MIN_KHZ, IF_MAX_KHZ] {
             let mut fake = initialised();
-            assert_eq!(tune(&mut fake, f, Lna::Least), Ok(()), "{f}");
+            assert_eq!(tune(&mut fake, f, Some(Lna::Least)), Ok(()), "{f}");
         }
     }
 
@@ -1639,7 +1671,7 @@ mod tests {
         for done in [1, 2, 7, CAL_LIMIT_MS] {
             let mut fake = initialised();
             fake.done15_at = Some(done);
-            tune(&mut fake, 1_318_000, Lna::Least).unwrap();
+            tune(&mut fake, 1_318_000, Some(Lna::Least)).unwrap();
             assert_eq!(fake.sleeps(), done);
             assert_eq!(polls(&fake, 0x15), done as usize + 1);
 
@@ -1665,9 +1697,9 @@ mod tests {
             fake.done15_at = done;
             let before = fake.regs;
             let mut finished = initialised();
-            tune(&mut finished, 1_318_000, Lna::Least).unwrap();
+            tune(&mut finished, 1_318_000, Some(Lna::Least)).unwrap();
             assert_eq!(
-                tune(&mut fake, 1_318_000, Lna::Least),
+                tune(&mut fake, 1_318_000, Some(Lna::Least)),
                 Err(TdaError::Calibration)
             );
             assert_eq!(fake.sleeps(), CAL_LIMIT_MS);
@@ -1699,7 +1731,7 @@ mod tests {
         let mut fake = initialised();
         fake.done15_at = None;
         assert_eq!(
-            tune(&mut fake, 1_318_000, Lna::Least),
+            tune(&mut fake, 1_318_000, Some(Lna::Least)),
             Err(TdaError::Calibration)
         );
         total += fake.now_ms;
@@ -1725,7 +1757,7 @@ mod tests {
     #[test]
     fn every_bus_error_of_tune_is_reported() {
         let mut clean = initialised();
-        tune(&mut clean, 1_318_000, Lna::Least).unwrap();
+        tune(&mut clean, 1_318_000, Some(Lna::Least)).unwrap();
         let init_calls = {
             let mut f = Fake::new();
             init(&mut f).unwrap();
@@ -1739,7 +1771,7 @@ mod tests {
             init(&mut fake).unwrap();
             fake.fail_at = Some(init_calls + n);
             assert_eq!(
-                tune(&mut fake, 1_318_000, Lna::Least),
+                tune(&mut fake, 1_318_000, Some(Lna::Least)),
                 Err(TdaError::Bus(init_calls + n)),
                 "call {n}"
             );
@@ -1767,7 +1799,7 @@ mod tests {
         probe.done15_at = None;
         let base = probe.calls;
         assert_eq!(
-            tune(&mut probe, 1_318_000, Lna::Least),
+            tune(&mut probe, 1_318_000, Some(Lna::Least)),
             Err(TdaError::Calibration)
         );
         let last = probe.calls - 1;
@@ -1776,7 +1808,7 @@ mod tests {
         fake.done15_at = None;
         fake.fail_at = Some(last);
         assert_eq!(
-            tune(&mut fake, 1_318_000, Lna::Least),
+            tune(&mut fake, 1_318_000, Some(Lna::Least)),
             Err(TdaError::Bus(last))
         );
         assert!(last > base);

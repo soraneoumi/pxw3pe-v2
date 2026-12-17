@@ -241,7 +241,8 @@ pub(crate) fn init_t<H: Hw>(hw: &mut H, addr: u8) -> Result<Nmi, Error<H::Error>
 }
 
 /// Tunes the ISDB-S core at `addr` to the intermediate frequency `if_khz` with LNA code `lna`
-/// and selects the TSID `tsid` (0xFFFF for any TS).
+/// (`None` leaves the tuner's LNA code as it is, `tda2014x::tune`) and selects the TSID `tsid`
+/// (0xFFFF for any TS).
 ///
 /// The TSID is written on every tune, before the reacquire that ends the sequence, so that the
 /// demodulator acquires the stream that was asked for. There is no lock wait: the caller polls
@@ -251,7 +252,7 @@ pub(crate) fn tune_s<H: Hw>(
     addr: u8,
     if_khz: u32,
     tsid: u16,
-    lna: Lna,
+    lna: Option<Lna>,
 ) -> Result<(), Error<H::Error>> {
     let if_khz = s_if_khz(if_khz).ok_or(Error::Frequency)?;
     write_all(hw, addr, &tc::PRE_TUNE_S)?;
@@ -811,7 +812,7 @@ mod tests {
         let mut hw = Fake::new();
         init_s(&mut hw, 0x11).unwrap();
         hw.take_log();
-        tune_s(&mut hw, 0x11, 1_318_000, 0x4010, Lna::Least).unwrap();
+        tune_s(&mut hw, 0x11, 1_318_000, 0x4010, Some(Lna::Least)).unwrap();
         let log = hw.take_log();
 
         let pre: Vec<_> = tc::PRE_TUNE_S
@@ -851,7 +852,7 @@ mod tests {
         init_s(&mut hw, 0x13).unwrap();
         for tsid in [0x4010, 0xFFFF, 0x0001] {
             hw.take_log();
-            tune_s(&mut hw, 0x13, 1_318_000, tsid, Lna::Least).unwrap();
+            tune_s(&mut hw, 0x13, 1_318_000, tsid, Some(Lna::Least)).unwrap();
             let [high, low] = tsid.to_be_bytes();
             assert!(hw.log.contains(&DemodWrite(0x13, 0x8F, high)));
             assert!(hw.log.contains(&DemodWrite(0x13, 0x90, low)));
@@ -865,7 +866,7 @@ mod tests {
         for khz in [0, 1_049_479, 2_053_001, 3_000_000, u32::MAX] {
             let mut hw = Fake::new();
             assert_eq!(
-                tune_s(&mut hw, 0x11, khz, 0xFFFF, Lna::Least),
+                tune_s(&mut hw, 0x11, khz, 0xFFFF, Some(Lna::Least)),
                 Err(Error::Frequency)
             );
             assert!(hw.log.is_empty(), "{khz} kHz");
@@ -874,7 +875,7 @@ mod tests {
             let mut hw = Fake::new();
             init_s(&mut hw, 0x11).unwrap();
             assert_eq!(
-                tune_s(&mut hw, 0x11, khz, 0xFFFF, Lna::Least),
+                tune_s(&mut hw, 0x11, khz, 0xFFFF, Some(Lna::Least)),
                 Ok(()),
                 "{khz} kHz"
             );
@@ -887,7 +888,7 @@ mod tests {
         init_s(&mut hw, 0x11).unwrap();
         let before = hw.calls;
         hw.take_log();
-        tune_s(&mut hw, 0x11, 1_318_000, 0xFFFF, Lna::Least).unwrap();
+        tune_s(&mut hw, 0x11, 1_318_000, 0xFFFF, Some(Lna::Least)).unwrap();
         // The calls up to the wait, which only a complete tuner programming reaches.
         let log = hw.take_log();
         let until_wait = log[..position_of_wait(&log)]
@@ -900,7 +901,7 @@ mod tests {
             hw.fail_at = Some(n);
             hw.take_log();
             assert_eq!(
-                tune_s(&mut hw, 0x11, 1_318_000, 0xFFFF, Lna::Least),
+                tune_s(&mut hw, 0x11, 1_318_000, 0xFFFF, Some(Lna::Least)),
                 Err(Error::Bus(Fail(n)))
             );
             assert_eq!(hw.calls, n + 1);

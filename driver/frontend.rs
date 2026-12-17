@@ -157,21 +157,27 @@ const LNA_CN_SETTLE_MS: u32 = 150;
 /// samples closer than that repeat a value.
 const LNA_CN_SAMPLES: u32 = 3;
 const LNA_CN_GAP_MS: u32 = 40;
-/// How much better, in 0.001 dB, `Lna::Full` has to measure to be chosen over `Lna::Least`:
-/// the two differ only on a strong input, where `Least` wins by 1 to 2 dB, and are within the
-/// sample spread of each other otherwise, so a small difference is noise and `Least` the choice
-/// that cannot lose much.
+/// How much better, in 0.001 dB, `Lna::Full` has to measure to be chosen over `Lna::Least`: a
+/// smaller difference is within the sample spread, and of two codes that measure alike `Least` is
+/// the one that does not overload when the input level rises.
 const LNA_FULL_MARGIN_MDB: i32 = 300;
 
-/// State of the two satellite tuners beyond the bus. They share one antenna input, so the LNA
-/// choice is one for both, and switching the LNA gain of one tuner takes the other's carrier away
-/// for up to 150 ms, so the comparison only runs while the other frontend is closed.
+/// The satellite tuner behind the other one. Their TDA2014x form a chain: tuner 0 sits at the
+/// antenna input, and tuner 1 takes its signal from the loop-through output of tuner 0, behind
+/// tuner 0's LNA.
+const SAT_DOWNSTREAM: usize = 1;
+
+/// State of the two satellite tuners beyond the bus.
+///
+/// The chain gives each tuner its own best LNA code: tuner 0 receives the full input level and
+/// tuner 1 a lower one, so the code that is best for one can cost the other several dB or its
+/// lock. It also makes a switch of the LNA gain reach one way only. Switching tuner 1's leaves
+/// tuner 0 untouched. Switching tuner 0's takes tuner 1's carrier away for up to 160 ms and
+/// changes the level tuner 1 receives. So tuner 1 compares the two codes at every tune, and
+/// tuner 0 only while the frontend of tuner 1 is closed; with it open, a tune of tuner 0 leaves the
+/// LNA code as its chip holds it, which is the choice of its last comparison (the chip keeps the
+/// code through sleep), and nothing is switched under the running stream.
 struct SatState {
-    /// The LNA code in use once a tune has let the two codes be compared (`choose_lna`); `None`
-    /// until then, when a tune uses `Lna::Least`. Cleared when the last satellite frontend is
-    /// closed, so that the next session measures the input it finds: the level drifts over hours on
-    /// a shared antenna system.
-    lna: Option<Lna>,
     /// Which satellite frontends are open (`Tuner::init` until `Tuner::sleep`).
     open: [bool; 2],
     /// The TSID each satellite tuner was last tuned to, `None` for any TS; the status reports lock
@@ -206,7 +212,7 @@ pub(crate) struct Core {
     stream: Arc<Stream>,
     routing: Routing,
     /// The mutex of a demodulator core serialises everything done to the core and the tuner
-    /// behind it. The satellite cores share one, with the LNA choice of their TDA2014x; each
+    /// behind it. The satellite cores share one, with the state of their chain of TDA2014x; each
     /// terrestrial core owns the state of its NMI120, which exists once `init_chips` has run.
     #[pin]
     sat: Mutex<SatState>,
@@ -232,7 +238,6 @@ impl Core {
                 stream,
                 routing,
                 sat <- new_mutex!(SatState {
-                    lna: None,
                     open: [false; 2],
                     tsid: [None; 2],
                     tsid_missing_logged: [false; 2],
@@ -310,23 +315,29 @@ impl Core {
             let mut state = self.sat.lock();
             state.tsid[tuner] = tsid;
             state.tsid_missing_logged[tuner] = false;
-            let lna = state.lna.unwrap_or(Lna::Least);
+            // The comparison starts from `Least` and switches the gain up to twice; tuner 0's
+            // gain is not switched while tuner 1 could be receiving through it.
+            let compare = tuner == SAT_DOWNSTREAM || !state.open[SAT_DOWNSTREAM];
+            let lna = compare.then_some(Lna::Least);
             isdb::tune_s(&mut self.hw(), addr, frequency, tsid.unwrap_or(ANY_TS), lna)
                 .map_err(|e| failed(tuner, format_args!("tuning to {} kHz", frequency), e))?;
-            // The comparison switches this tuner's LNA gain twice, and each switch costs the
-            // other tuner its carrier; it waits for a session that has the input to itself.
-            if state.lna.is_none() && !state.open[tuner ^ 1] {
-                let (chosen, switched) = self.choose_lna(tuner, addr).map_err(|e| {
+            if compare {
+                let switched = self.choose_lna(tuner, addr).map_err(|e| {
                     failed(
                         tuner,
                         format_args!("comparing the LNA settings at {} kHz", frequency),
                         e,
                     )
                 })?;
-                state.lna = chosen;
                 if switched {
                     settle_us = LOCK_SETTLE_AFTER_GAIN_SWITCH_US;
                 }
+            } else if log::enabled(Level::Info) {
+                pr_info!(
+                    "satellite tuner {}: LNA setting kept while tuner {} is open\n",
+                    tuner,
+                    SAT_DOWNSTREAM
+                );
             }
         } else {
             let mut state = self.terrestrial(tuner).lock();
@@ -341,18 +352,14 @@ impl Core {
     /// with the better C/N in the chip: `Full` if it locks where `Least` does not or measures
     /// better by [`LNA_FULL_MARGIN_MDB`], `Least` otherwise. `Least` is measured first, right after
     /// the tune's own lock, then `Full` after a switch; each gets the lock wait and the C/N samples
-    /// of the `LNA_*` constants. Returns the choice (`None`, with `Least` back in place, if neither
-    /// code locked: the next tune tries again) and whether the chip's gain was switched after the
-    /// last measurement, which costs the demodulator about a second of sporadic packet loss.
+    /// of the `LNA_*` constants; if neither code locks, `Least` stays. Returns whether the chip's
+    /// gain was switched after the last measurement, which costs the demodulator about a second of
+    /// sporadic packet loss.
     /// Switching down to `Least` is the slower direction: the demodulator takes more than the lock
     /// wait to lock again, and its first readings after that are far too low, which is why `Least`
     /// is never measured after a switch. Runs in the DVB frontend thread with the core's mutex
     /// held, like a tune.
-    fn choose_lna(
-        &self,
-        tuner: usize,
-        addr: u8,
-    ) -> Result<(Option<Lna>, bool), isdb::Error<i2c::Error>> {
+    fn choose_lna(&self, tuner: usize, addr: u8) -> Result<bool, isdb::Error<i2c::Error>> {
         let mut hw = self.hw();
         let least = cn_after_lock(&mut hw, addr)?;
         isdb::set_lna_s(&mut hw, addr, Lna::Full)?;
@@ -362,12 +369,11 @@ impl Core {
                 isdb::set_lna_s(&mut hw, addr, Lna::Least)?;
                 if log::enabled(Level::Notice) {
                     pr_notice!(
-                        "satellite tuner {}: no lock with either LNA setting, the comparison \
-                         waits for the next tune\n",
+                        "satellite tuner {}: no lock with either LNA setting\n",
                         tuner
                     );
                 }
-                return Ok((None, true));
+                return Ok(true);
             }
             (None, Some(_)) => Lna::Full,
             (Some(_), None) => Lna::Least,
@@ -388,7 +394,7 @@ impl Core {
                 chosen
             );
         }
-        Ok((Some(chosen), switched))
+        Ok(switched)
     }
 
     /// Records that the frontend of satellite tuner `tuner` is open.
@@ -396,14 +402,9 @@ impl Core {
         self.sat.lock().open[tuner] = true;
     }
 
-    /// Records that the frontend of satellite tuner `tuner` is closed; once both are, the LNA
-    /// choice is forgotten and the next tune compares again.
+    /// Records that the frontend of satellite tuner `tuner` is closed.
     fn close_satellite(&self, tuner: usize) {
-        let mut state = self.sat.lock();
-        state.open[tuner] = false;
-        if !state.open.iter().any(|&open| open) {
-            state.lna = None;
-        }
+        self.sat.lock().open[tuner] = false;
     }
 
     fn status(&self, tuner: usize) -> Result<isdb::Status, isdb::Error<i2c::Error>> {
@@ -625,8 +626,8 @@ impl dvb::Frontend for Tuner {
         Ok(())
     }
 
-    // Closing stops the core, ends the LNB request and the session's LNA choice. The request is
-    // withdrawn even if stopping the core failed.
+    // Closing stops the core and ends the LNB request. The request is withdrawn even if stopping
+    // the core failed.
     fn sleep(&self) -> Result {
         self.close_log();
         self.core.stream.begin_core_change(self.index);
