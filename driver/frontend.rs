@@ -14,7 +14,7 @@ use crate::{
         isdb::{self, Hw},
         nmi::{self, Nmi},
         tally::{Failures, Reception},
-        tc90522,
+        tc90522::{self, StreamSelect},
         tda2014x::Lna,
         ts::Routing,
     },
@@ -29,19 +29,6 @@ use kernel::{
     prelude::*,
     sync::{Arc, Mutex},
 };
-
-/// The TSID that makes the demodulator output any TS.
-const ANY_TS: u16 = 0xFFFF;
-
-/// The TSID user space asked for through DTV_STREAM_ID, if any.
-///
-/// The DVB API defines 1..=65535 as ISDB stream IDs and any other value as "no filter". 0xFFFF
-/// is excluded as well: the demodulator takes it as "output any TS", which is no selection.
-fn requested_tsid(stream_id: u32) -> Option<u16> {
-    u16::try_from(stream_id)
-        .ok()
-        .filter(|&id| id != 0 && id != ANY_TS)
-}
 
 /// Chip-level access for the tuning logic. Every operation takes the I2C bus for itself only, so
 /// that the sleeps in the tuning sequences do not block the other tuners.
@@ -180,9 +167,10 @@ const SAT_DOWNSTREAM: usize = 1;
 struct SatState {
     /// Which satellite frontends are open (`Tuner::init` until `Tuner::sleep`).
     open: [bool; 2],
-    /// The TSID each satellite tuner was last tuned to, `None` for any TS; the status reports lock
-    /// only while the transponder carries it (`isdb::status_s`).
-    tsid: [Option<u16>; 2],
+    /// The stream each satellite tuner was last tuned to. A TSID limits the lock the status reports
+    /// to transponders that carry it (`isdb::status_s`); a position becomes the TSID found there
+    /// at the first status read with lock (`Core::status`).
+    stream: [StreamSelect; 2],
     /// Per satellite tuner: a status read since the last tune found the TSID missing from the
     /// transponder, which is logged once per tune.
     tsid_missing_logged: [bool; 2],
@@ -239,7 +227,7 @@ impl Core {
                 routing,
                 sat <- new_mutex!(SatState {
                     open: [false; 2],
-                    tsid: [None; 2],
+                    stream: [StreamSelect::Any; 2],
                     tsid_missing_logged: [false; 2],
                 }),
                 ter0 <- new_mutex!(None),
@@ -311,16 +299,22 @@ impl Core {
         let addr = self.routing.demod_addr(tuner);
         let mut settle_us = LOCK_SETTLE_US;
         if tuner < 2 {
-            let tsid = requested_tsid(stream_id);
+            let stream = StreamSelect::from_stream_id(stream_id);
             let mut state = self.sat.lock();
-            state.tsid[tuner] = tsid;
+            state.stream[tuner] = stream;
             state.tsid_missing_logged[tuner] = false;
             // The comparison starts from `Least` and switches the gain up to twice; tuner 0's
             // gain is not switched while tuner 1 could be receiving through it.
             let compare = tuner == SAT_DOWNSTREAM || !state.open[SAT_DOWNSTREAM];
             let lna = compare.then_some(Lna::Least);
-            isdb::tune_s(&mut self.hw(), addr, frequency, tsid.unwrap_or(ANY_TS), lna)
-                .map_err(|e| failed(tuner, format_args!("tuning to {} kHz", frequency), e))?;
+            isdb::tune_s(
+                &mut self.hw(),
+                addr,
+                frequency,
+                stream.tsid().unwrap_or(tc90522::ANY_TS),
+                lna,
+            )
+            .map_err(|e| failed(tuner, format_args!("tuning to {} kHz", frequency), e))?;
             if compare {
                 let switched = self.choose_lna(tuner, addr).map_err(|e| {
                     failed(
@@ -411,8 +405,18 @@ impl Core {
         let addr = self.routing.demod_addr(tuner);
         if tuner < 2 {
             let mut state = self.sat.lock();
-            let tsid = state.tsid[tuner];
-            let status = isdb::status_s(&mut self.hw(), addr, tsid)?;
+            let tsid = state.stream[tuner].tsid();
+            let mut status = isdb::status_s(&mut self.hw(), addr, tsid)?;
+            if let StreamSelect::Slot(slot) = state.stream[tuner] {
+                if status.fe_status & tc90522::FE_HAS_LOCK != 0 {
+                    // The stream is still muted: this is the first lock since the tune, and the
+                    // settle time that starts with it is longer than the change of stream.
+                    match isdb::select_slot_s(&mut self.hw(), addr, slot)? {
+                        Some(tsid) => state.stream[tuner] = StreamSelect::Tsid(tsid),
+                        None => status.fe_status &= !tc90522::FE_HAS_LOCK,
+                    }
+                }
+            }
             if let Some(tsid) = tsid.filter(|_| status.tsid_missing) {
                 if !state.tsid_missing_logged[tuner] {
                     state.tsid_missing_logged[tuner] = true;

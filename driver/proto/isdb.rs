@@ -242,11 +242,11 @@ pub(crate) fn init_t<H: Hw>(hw: &mut H, addr: u8) -> Result<Nmi, Error<H::Error>
 
 /// Tunes the ISDB-S core at `addr` to the intermediate frequency `if_khz` with LNA code `lna`
 /// (`None` leaves the tuner's LNA code as it is, `tda2014x::tune`) and selects the TSID `tsid`
-/// (0xFFFF for any TS).
+/// (`tc::ANY_TS` for any TS).
 ///
 /// The TSID is written on every tune, before the reacquire that ends the sequence, so that the
 /// demodulator acquires the stream that was asked for. There is no lock wait: the caller polls
-/// [`status_s`].
+/// [`status_s`], and selects a stream by its position with [`select_slot_s`] after the lock.
 pub(crate) fn tune_s<H: Hw>(
     hw: &mut H,
     addr: u8,
@@ -261,6 +261,32 @@ pub(crate) fn tune_s<H: Hw>(
     write_all(hw, addr, &tc::POST_TUNE_S)?;
     write_all(hw, addr, &tc::tsid_writes(tsid))?;
     write_all(hw, addr, &[tc::REACQUIRE_S])
+}
+
+/// Selects the stream at position `slot` of the TMCC TSID list (`tc::slot_tsid`) on the locked
+/// ISDB-S core at `addr` and returns its TSID, or `None`, with nothing written, if the list names
+/// no stream.
+///
+/// The acquisition is not restarted: the demodulator changes the stream within 20 ms and keeps its
+/// lock, which a restart would cost for 150 ms.
+pub(crate) fn select_slot_s<H: Hw>(
+    hw: &mut H,
+    addr: u8,
+    slot: u8,
+) -> Result<Option<u16>, Error<H::Error>> {
+    let list = read_tsid_list(hw, addr)?;
+    let tsid = tc::slot_tsid(&list, slot);
+    if let Some(tsid) = tsid {
+        write_all(hw, addr, &tc::tsid_writes(tsid))?;
+    }
+    Ok(tsid)
+}
+
+fn read_tsid_list<H: Hw>(hw: &mut H, addr: u8) -> Result<[u8; tc::TSID_LIST_LEN], Error<H::Error>> {
+    let mut list = [0; tc::TSID_LIST_LEN];
+    hw.demod_read(addr, tc::REG_S_TSID_LIST, &mut list)
+        .map_err(Error::Bus)?;
+    Ok(list)
 }
 
 /// Stops the ISDB-T core at `addr` and then the tuner behind it: the core first, so that its TS
@@ -355,10 +381,7 @@ pub(crate) fn status_s<H: Hw>(
             .map_err(Error::Bus)?;
         errors = Some(tc::errors_s(&raw));
         if let Some(tsid) = tsid {
-            let mut list = [0; tc::TSID_LIST_LEN];
-            hw.demod_read(addr, tc::REG_S_TSID_LIST, &mut list)
-                .map_err(Error::Bus)?;
-            if !tc::tsid_listed(&list, tsid) {
+            if !tc::tsid_listed(&read_tsid_list(hw, addr)?, tsid) {
                 fe_status &= !tc::FE_HAS_LOCK;
                 tsid_missing = true;
             }
@@ -1140,6 +1163,32 @@ mod tests {
         assert_eq!(status.errors, None);
         assert!(!status.tsid_missing);
         assert_eq!(hw.log.len(), 2);
+    }
+
+    #[test]
+    fn select_slot_s_writes_the_tsid_found_and_does_not_restart_the_acquisition() {
+        let mut hw = Fake::new();
+        for (i, b) in [0x40, 0xF1, 0x40, 0xF2, 0x48, 0xF3]
+            .into_iter()
+            .chain([0xFF; 10])
+            .enumerate()
+        {
+            hw.set_demod(0x11, 0xCE + i as u8, b);
+        }
+        assert_eq!(select_slot_s(&mut hw, 0x11, 2), Ok(Some(0x48F3)));
+        assert_eq!(
+            hw.log,
+            [
+                DemodRead(0x11, 0xCE, 16),
+                DemodWrite(0x11, 0x8F, 0x48),
+                DemodWrite(0x11, 0x90, 0xF3),
+            ]
+        );
+
+        // A list without a stream: nothing is selected.
+        let mut hw = Fake::new();
+        assert_eq!(select_slot_s(&mut hw, 0x11, 0), Ok(None));
+        assert_eq!(hw.log, [DemodRead(0x11, 0xCE, 16)]);
     }
 
     #[test]

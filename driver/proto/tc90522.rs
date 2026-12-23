@@ -95,7 +95,45 @@ pub(crate) const REG_TSID_HIGH: u8 = 0x8F;
 /// ISDB-S register holding the low byte of the TSID.
 pub(crate) const REG_TSID_LOW: u8 = 0x90;
 
-/// The writes selecting `tsid`. 0xFFFF means "any TS", a decision of this driver.
+/// The TSID that makes the demodulator output any TS.
+pub(crate) const ANY_TS: u16 = 0xFFFF;
+
+/// Which transport stream of a transponder is delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamSelect {
+    /// Whatever the demodulator outputs by itself.
+    Any,
+    /// The stream with this TSID, or none.
+    Tsid(u16),
+    /// The stream at this position of the TMCC TSID list, which is known only with lock
+    /// ([`slot_tsid`]).
+    Slot(u8),
+}
+
+impl StreamSelect {
+    /// The selection a DVB stream ID asks for: below [`TSID_SLOTS`] a position in the
+    /// transponder's list, up to 0xFFFE a TSID, anything else no selection. The TSIDs of the BS
+    /// and CS networks start far above the positions, so the two ranges do not meet. With
+    /// positions a channel list does not depend on the TSIDs, which change when the
+    /// broadcasters rearrange the transponders.
+    pub(crate) fn from_stream_id(stream_id: u32) -> Self {
+        match u16::try_from(stream_id) {
+            Ok(id) if usize::from(id) < TSID_SLOTS => StreamSelect::Slot(id as u8),
+            Ok(id) if id != ANY_TS => StreamSelect::Tsid(id),
+            _ => StreamSelect::Any,
+        }
+    }
+
+    /// The TSID, if it is known.
+    pub(crate) fn tsid(self) -> Option<u16> {
+        match self {
+            StreamSelect::Tsid(tsid) => Some(tsid),
+            StreamSelect::Any | StreamSelect::Slot(_) => None,
+        }
+    }
+}
+
+/// The writes selecting `tsid` ([`ANY_TS`] for any TS).
 pub(crate) const fn tsid_writes(tsid: u16) -> [Write; 2] {
     let [high, low] = tsid.to_be_bytes();
     [(REG_TSID_HIGH, high), (REG_TSID_LOW, low)]
@@ -104,19 +142,40 @@ pub(crate) const fn tsid_writes(tsid: u16) -> [Write; 2] {
 /// ISDB-S register of the first byte of the TMCC TSID list: [`TSID_LIST_LEN`] bytes, the eight
 /// big-endian TSIDs of the streams the transponder carries, read in one burst.
 pub(crate) const REG_S_TSID_LIST: u8 = 0xCE;
+/// Entries of the TMCC TSID list.
+const TSID_SLOTS: usize = 8;
 /// Length of the TMCC TSID list in bytes.
-pub(crate) const TSID_LIST_LEN: usize = 16;
+pub(crate) const TSID_LIST_LEN: usize = 2 * TSID_SLOTS;
+
+/// The TSIDs of the TMCC TSID list `list` in its order, without the unused entries (0xFFFF, and 0
+/// while the list is not filled).
+// `as_chunks` needs Rust 1.88, and the kernel supports older compilers.
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn listed_tsids(list: &[u8; TSID_LIST_LEN]) -> impl Iterator<Item = u16> {
+    list.chunks_exact(2)
+        .map(|entry| u16::from_be_bytes([entry[0], entry[1]]))
+        .filter(|&tsid| tsid != 0 && tsid != ANY_TS)
+}
 
 /// Whether the TMCC TSID list `list` (read from [`REG_S_TSID_LIST`]) names `tsid`.
 ///
 /// The demodulator locks on a transponder whatever TSID is selected, and for a TSID the transponder
 /// does not carry it delivers the transponder's first TS: only the list tells whether the selected
 /// stream exists.
-// `as_chunks` needs Rust 1.88, and the kernel supports older compilers.
-#[allow(clippy::chunks_exact_to_as_chunks)]
 pub(crate) fn tsid_listed(list: &[u8; TSID_LIST_LEN], tsid: u16) -> bool {
-    list.chunks_exact(2)
-        .any(|entry| u16::from_be_bytes([entry[0], entry[1]]) == tsid)
+    listed_tsids(list).any(|listed| listed == tsid)
+}
+
+/// The TSID at position `slot` of the TMCC TSID list `list`; the first one if the transponder
+/// carries fewer streams, `None` if the list names none.
+///
+/// A position without a stream gives a stream and not a failure for the channel scans of
+/// applications: a scan of every position then finds each position answered, which takes no
+/// timeout and replaces what an earlier scan found there.
+pub(crate) fn slot_tsid(list: &[u8; TSID_LIST_LEN], slot: u8) -> Option<u16> {
+    listed_tsids(list)
+        .nth(usize::from(slot))
+        .or_else(|| listed_tsids(list).next())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -459,6 +518,53 @@ mod tests {
         assert_eq!(FE_HAS_VITERBI, 0x04);
         assert_eq!(FE_HAS_SYNC, 0x08);
         assert_eq!(FE_HAS_LOCK, 0x10);
+    }
+
+    #[test]
+    fn slot_tsid_counts_the_listed_streams_and_falls_back_to_the_first() {
+        // BS-9: two streams, whose TSIDs end in 0 and 2.
+        let mut list = [0xFF; TSID_LIST_LEN];
+        list[..4].copy_from_slice(&[0x40, 0x90, 0x40, 0x92]);
+        assert_eq!(slot_tsid(&list, 0), Some(0x4090));
+        assert_eq!(slot_tsid(&list, 1), Some(0x4092));
+        for slot in 2..8 {
+            assert_eq!(slot_tsid(&list, slot), Some(0x4090));
+        }
+        // All eight positions used.
+        let full: [u8; TSID_LIST_LEN] =
+            core::array::from_fn(|i| if i % 2 == 0 { 0x40 } else { 0x10 + i as u8 / 2 });
+        for slot in 0..8 {
+            assert_eq!(slot_tsid(&full, slot), Some(0x4010 + u16::from(slot)));
+        }
+        // No stream, and a list that is not filled yet.
+        assert_eq!(slot_tsid(&[0xFF; TSID_LIST_LEN], 0), None);
+        assert_eq!(slot_tsid(&[0; TSID_LIST_LEN], 0), None);
+    }
+
+    #[test]
+    fn stream_ids_are_positions_tsids_or_no_selection() {
+        for slot in 0..8 {
+            assert_eq!(
+                StreamSelect::from_stream_id(slot),
+                StreamSelect::Slot(slot as u8)
+            );
+        }
+        assert_eq!(StreamSelect::from_stream_id(8), StreamSelect::Tsid(8));
+        assert_eq!(
+            StreamSelect::from_stream_id(0x4010),
+            StreamSelect::Tsid(0x4010)
+        );
+        assert_eq!(
+            StreamSelect::from_stream_id(0xFFFE),
+            StreamSelect::Tsid(0xFFFE)
+        );
+        // Any TS, a value beyond 16 bits, and NO_STREAM_ID_FILTER.
+        for id in [0xFFFF, 0x1_0000, 0x1_4010, u32::MAX] {
+            assert_eq!(StreamSelect::from_stream_id(id), StreamSelect::Any);
+        }
+        assert_eq!(StreamSelect::Tsid(0x4010).tsid(), Some(0x4010));
+        assert_eq!(StreamSelect::Slot(1).tsid(), None);
+        assert_eq!(StreamSelect::Any.tsid(), None);
     }
 
     #[test]
