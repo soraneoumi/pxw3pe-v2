@@ -43,11 +43,11 @@ sudo depmod -a
 Copy only the sources, not build output, into the DKMS source directory:
 
 ```sh
-sudo mkdir -p /usr/src/pxw3pe-0.1.4
+sudo mkdir -p /usr/src/pxw3pe-1.0.4
 sudo cp -r dkms.conf Kbuild Makefile *.rs *_glue.[ch] proto uapi \
-    /usr/src/pxw3pe-0.1.4/
-sudo dkms add pxw3pe/0.1.4
-sudo dkms install pxw3pe/0.1.4 -k <kernel release>
+    /usr/src/pxw3pe-1.0.4/
+sudo dkms add pxw3pe/1.0.4
+sudo dkms install pxw3pe/1.0.4 -k <kernel release>
 ```
 
 DKMS builds against `/lib/modules/<kernel release>/build`, so it needs headers with the Rust
