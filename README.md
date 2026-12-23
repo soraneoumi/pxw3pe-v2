@@ -38,14 +38,14 @@ kernel/build-kernel.sh 6.18.59
 ```sh
 sudo -i
 install -D -m 0644 kernel/dkms-kernel-key.conf /etc/dkms/framework.conf.d/kernel-key.conf
-mkdir -p /usr/src/pxw3pe-0.1.3
-cp -r driver/* /usr/src/pxw3pe-0.1.3/
-dkms add pxw3pe/0.1.3
-dkms install pxw3pe/0.1.3 -k $(uname -r)
+mkdir -p /usr/src/pxw3pe-0.1.4
+cp -r driver/* /usr/src/pxw3pe-0.1.4/
+dkms add pxw3pe/0.1.4
+dkms install pxw3pe/0.1.4 -k $(uname -r)
 modprobe pxw3pe
 ```
 
-チューニングは通常の DVB API です。ISDB-S は `DTV_FREQUENCY` に IF（kHz）、`DTV_STREAM_ID` に TSID を渡します。
+チューニングは通常の DVB API です。ISDB-S は `DTV_FREQUENCY` に IF（kHz）、`DTV_STREAM_ID` に TSID、またはトランスポンダ内の順番（0～7）を渡します。
 
 ### 3. カードリーダー（任意）
 ```sh

@@ -43,11 +43,11 @@ sudo depmod -a
 Copy only the sources, not build output, into the DKMS source directory:
 
 ```sh
-sudo mkdir -p /usr/src/pxw3pe-0.1.3
+sudo mkdir -p /usr/src/pxw3pe-0.1.4
 sudo cp -r dkms.conf Kbuild Makefile *.rs *_glue.[ch] proto uapi \
-    /usr/src/pxw3pe-0.1.3/
-sudo dkms add pxw3pe/0.1.3
-sudo dkms install pxw3pe/0.1.3 -k <kernel release>
+    /usr/src/pxw3pe-0.1.4/
+sudo dkms add pxw3pe/0.1.4
+sudo dkms install pxw3pe/0.1.4 -k <kernel release>
 ```
 
 DKMS builds against `/lib/modules/<kernel release>/build`, so it needs headers with the Rust
@@ -84,9 +84,14 @@ report version 0x11.
 - ISDB-T: `DTV_FREQUENCY` in Hz (for example 473142857 for UHF 13). The tuner is programmed with
   the frequency rounded to the nearest kHz; 93 to 768 MHz are accepted.
 - ISDB-S: `DTV_FREQUENCY` as the L-band IF in kHz (RF minus 10678000, for example 1318000 for
-  BS-15; 1049480 to 2053000 are accepted). `DTV_STREAM_ID` is the TSID (1..0xFFFE), as the DVB
-  API defines it, on BS and CS alike; any other value selects no stream and the demodulator
-  outputs any TS. The TSID is written on every tune.
+  BS-15; 1049480 to 2053000 are accepted). `DTV_STREAM_ID` selects the transport stream, on
+  BS and CS alike: 8 to 0xFFFE is its TSID, as the DVB API defines it, and 0 to 7 is its position
+  among the streams the transponder lists, whatever their TSIDs are. Any other value selects no
+  stream and the demodulator outputs any TS.
+- A TSID the transponder does not carry gives no lock. A position it does not use gives the first
+  stream. A channel list with every transponder and the positions 0 to 7 therefore stays valid
+  when the broadcasters rearrange the streams, and a scan of it runs into no timeout on unused
+  positions; it finds the first stream of a transponder several times.
 - A tune that fails is reported as no lock until the next tune.
 - Lock and signal bits are decoded from the demodulator's status registers; ISDB-T lock
   additionally needs the mode check `(0xB0 & 0x0F) >= 8`. The C/N is reported with lock only.
